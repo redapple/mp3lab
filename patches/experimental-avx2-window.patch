@@ -1,0 +1,53 @@
+diff --git a/libavcodec/x86/mpegaudiodsp.c b/libavcodec/x86/mpegaudiodsp.c
+index bf1f48a..066ba8c 100644
+--- a/libavcodec/x86/mpegaudiodsp.c
++++ b/libavcodec/x86/mpegaudiodsp.c
+@@ -239,6 +239,40 @@ DECL_IMDCT_BLOCKS(avx,avx)
+ #endif
+ #endif /* HAVE_X86ASM */
+ 
++#include <immintrin.h>
++#define T __attribute__((target("avx2")))
++/* same operation order as the SSE version, so same rounding */
++static T av_always_inline void win8(const float *b0,const float *b,const float *w1,const float *w2,__m256 *a,__m256 *c)
++{
++    __m256 x=_mm256_setzero_ps(),y=x;
++    for(int k=0;k<8;k++){
++        __m256 v=_mm256_loadu_ps(k?b+64*k:b0);
++        x=_mm256_sub_ps(x,_mm256_mul_ps(v,_mm256_loadu_ps(w1+64*k)));
++        y=_mm256_sub_ps(y,_mm256_mul_ps(v,_mm256_loadu_ps(w2+16*k)));
++    }
++    *a=x;*c=y;
++}
++static T void apply_window_mp3_avx2(float *in,float *win,int *unused,float *out,ptrdiff_t incr)
++{
++    LOCAL_ALIGNED_32(float,sa,[24]);LOCAL_ALIGNED_32(float,sb,[24]);
++    LOCAL_ALIGNED_32(float,sc,[24]);LOCAL_ALIGNED_32(float,sd,[24]);
++    const __m256i r=_mm256_setr_epi32(7,6,5,4,3,2,1,0);
++    __m256 a,c; float sum;
++    if(incr!=1){apply_window_mp3(in,win,unused,out,incr);return;}
++    for(int i=0;i<32;i+=8)_mm256_storeu_ps(in+512+i,_mm256_insertf128_ps(_mm256_castps128_ps256(_mm_load_ps(in+i)),_mm_load_ps(in+i+4),1));
++    for(int i=0;i<16;i+=8){
++        win8(in+528+i,in+16+i,win+i,win+512+i,&a,&c);_mm256_store_ps(sa+i,a);_mm256_store_ps(sc+i,c);
++        win8(in+32+i,in+32+i,win+48+i,win+640+i,&a,&c);_mm256_store_ps(sb+i,a);_mm256_store_ps(sd+i,c);
++    }
++    SUM8(MACS, sa[0], win + 32, in + 48);
++    sc[0]=0;sb[16]=0;sd[16]=0;
++    for(int i=0;i<16;i+=8){
++        _mm256_storeu_ps(out+i,_mm256_sub_ps(_mm256_permutevar8x32_ps(_mm256_loadu_ps(sd+9-i),r),_mm256_load_ps(sa+i)));
++        _mm256_storeu_ps(out+16+i,_mm256_add_ps(_mm256_permutevar8x32_ps(_mm256_loadu_ps(sc+9-i),r),_mm256_loadu_ps(sb+i)));
++    }
++    sum=0;SUM8(MLSS,sum,win+16+32,in+32);
++    out[16]=sum;
++}
+ av_cold void ff_mpadsp_init_x86_tabs(void)
+ {
+     int i, j;
+@@ -264,6 +298,7 @@ av_cold void ff_mpadsp_init_x86(MPADSPContext *s)
+     if (INLINE_SSE(cpu_flags)) {
+         s->apply_window_float = apply_window_mp3;
+     }
++    if (EXTERNAL_AVX2_FAST(cpu_flags)) s->apply_window_float = apply_window_mp3_avx2;
+ #endif /* HAVE_SSE_INLINE */
+ 
+ #if HAVE_X86ASM
