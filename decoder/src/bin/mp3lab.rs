@@ -1,0 +1,59 @@
+//! mp3lab bench file.mp3 [reps]     best time to decode a file held in memory, one thread
+//! mp3lab dump  file.mp3 out.f32    interleaved 32-bit float samples
+
+use mp3lab::{Decoder, MAX_SAMPLES};
+use std::io::Write;
+use std::time::Instant;
+
+fn main() {
+    let a: Vec<String> = std::env::args().collect();
+    if a.len() < 3 {
+        eprintln!("usage: mp3lab bench file.mp3 [reps] | mp3lab dump file.mp3 out.f32");
+        std::process::exit(2);
+    }
+    let data = std::fs::read(&a[2]).expect("cannot read the file");
+    let mut bufs = [vec![0f32; MAX_SAMPLES], vec![0f32; MAX_SAMPLES]];
+    let Some(d) = Decoder::new(&data) else {
+        eprintln!("no MPEG-1 Layer III frame in {}", a[2]);
+        std::process::exit(1);
+    };
+    let f = d.format();
+    let mut run = |mut d: Decoder, sink: &mut dyn FnMut(&[Vec<f32>; 2], usize)| {
+        let mut total = 0;
+        loop {
+            let mut out: Vec<&mut [f32]> = bufs.iter_mut().take(f.channels).map(|b| &mut b[..]).collect();
+            let n = d.next(&mut out);
+            if n == 0 {
+                return total;
+            }
+            sink(&bufs, n);
+            total += n;
+        }
+    };
+    if a[1] == "dump" {
+        let mut o = std::io::BufWriter::new(std::fs::File::create(&a[3]).unwrap());
+        run(d, &mut |b, n| {
+            for i in 0..n {
+                for b in &b[..f.channels] {
+                    o.write_all(&b[i].to_le_bytes()).unwrap();
+                }
+            }
+        });
+    } else {
+        let mut best = f64::MAX;
+        let mut init = f64::MAX;
+        let mut n = 0;
+        for _ in 0..a.get(3).map_or(15, |r| r.parse().unwrap()) {
+            let t = Instant::now();
+            let d = Decoder::new(&data).unwrap();
+            init = init.min(t.elapsed().as_secs_f64());
+            let t = Instant::now();
+            n = run(d, &mut |b, _| {
+                std::hint::black_box(b);
+            });
+            best = best.min(t.elapsed().as_secs_f64());
+        }
+        let secs = n as f64 / f.sample_rate as f64;
+        println!("{:.2} ms  {:.0} x  seconds={secs:.1}  (setup {:.2} ms, not counted)", best * 1e3, secs / best, init * 1e3);
+    }
+}

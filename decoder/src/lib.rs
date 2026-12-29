@@ -1,0 +1,533 @@
+//! MPEG-1 Layer III decoder built for throughput: it decodes 32 granule/channel streams per
+//! batch, interleaving their Huffman codes and running the transforms across them.
+//!
+//! x86-64 with AVX2, FMA and BMI2 only for now. Damaged granules come out silent.
+
+#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "bmi2")))]
+compile_error!("build with -C target-cpu=x86-64-v3 or better");
+
+pub mod dsp;
+pub mod huff;
+mod tables;
+
+use dsp::{Block, Synth};
+use huff::{BATCH, Stream};
+use std::arch::x86_64::*;
+use tables::*;
+
+/// Samples per channel in a full batch, stereo and mono.
+pub const MAX_SAMPLES: usize = BATCH * 576;
+
+const RATES: [u32; 3] = [44100, 48000, 32000];
+const KBPS: [usize; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+const MAX_FRAME: usize = 1441;
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Format {
+    pub sample_rate: u32,
+    pub channels: usize,
+}
+
+#[derive(Clone, Copy)]
+struct Header {
+    rate: usize,
+    channels: usize,
+    len: usize,
+    crc: bool,
+    ms: bool,
+    intensity: bool,
+}
+
+fn header(d: &[u8]) -> Option<Header> {
+    let h = d.get(..4)?;
+    if h[0] != 0xff || h[1] & 0xfe != 0xfa {
+        return None;
+    }
+    let kbps = *KBPS.get(h[2] as usize >> 4)?;
+    let rate = h[2] as usize >> 2 & 3;
+    if kbps == 0 || rate == 3 {
+        return None;
+    }
+    let joint = h[3] >> 6 == 1;
+    Some(Header {
+        rate,
+        channels: if h[3] >> 6 == 3 { 1 } else { 2 },
+        len: 144_000 * kbps / RATES[rate] as usize + (h[2] as usize >> 1 & 1),
+        crc: h[1] & 1 == 0,
+        ms: joint && h[3] & 0x20 != 0,
+        intensity: joint && h[3] & 0x10 != 0,
+    })
+}
+
+struct Bits<'a> {
+    d: &'a [u8],
+    pos: usize,
+}
+impl Bits<'_> {
+    /// Up to 25 bits; `d` must go on for 4 bytes.
+    #[inline(always)]
+    fn get(&mut self, n: u32) -> u32 {
+        let b = self.pos >> 3;
+        let v = u32::from_be_bytes(self.d[b..b + 4].try_into().unwrap());
+        let v = v << (self.pos & 7);
+        self.pos += n as usize;
+        if n == 0 { 0 } else { v >> (32 - n) }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Granule {
+    block: Block,
+    ms: bool,
+    intensity: bool,
+    gain: i32,
+    sub_gain: [i32; 3],
+    preflag: bool,
+    sf_shift: u32,
+    sf: [u8; 40],
+}
+impl Granule {
+    const EMPTY: Granule = Granule {
+        block: Block { kind: 0, mixed: false }, ms: false, intensity: false, gain: 0, sub_gain: [0; 3],
+        preflag: false, sf_shift: 0, sf: [0; 40],
+    };
+}
+
+pub struct Decoder<'a> {
+    data: &'a [u8],
+    at: usize,
+    format: Format,
+    rate: usize,
+    tables: Box<huff::Tables>,
+    synth: Box<Synth>,
+    streams: Box<[Stream; BATCH]>,
+    granules: [Granule; BATCH],
+    gains: Box<[f32; 576 + 32]>,
+    lines: Box<[[f32; 576 + 32]; dsp::LANES]>,
+    /// Main data without headers: up to 511 bytes of reservoir, then the batch.
+    main: Vec<u8>,
+    main_len: usize,
+    long_pairs: [u16; 23], // where long bands start
+    pow43: Vec<f32>,
+    gain: Vec<f32>, // 2^((i - 400) / 4)
+}
+
+impl<'a> Decoder<'a> {
+    /// None if there is no MPEG-1 Layer III frame.
+    pub fn new(data: &'a [u8]) -> Option<Self> {
+        let mut at = 0;
+        if data.len() > 10 && &data[..3] == b"ID3" {
+            at = 10 + data[6..10].iter().fold(0, |a, &b| a << 7 | (b & 127) as usize);
+        }
+        // two headers in a row
+        let h = loop {
+            let h = header(data.get(at..)?);
+            if let Some(h) = h
+                && (at + h.len == data.len() || data.get(at + h.len..).and_then(header).is_some())
+            {
+                break h;
+            }
+            at += 1;
+        };
+        // a frame that describes the file holds no sound
+        let tag = at + if h.channels == 2 { 36 } else { 21 };
+        if matches!(data.get(tag..tag + 4), Some(b"Xing" | b"Info")) {
+            at += h.len;
+        }
+        Some(Decoder {
+            data,
+            at,
+            format: Format { sample_rate: RATES[h.rate], channels: h.channels },
+            rate: h.rate,
+            tables: huff::Tables::new(),
+            synth: Synth::new(),
+            streams: Box::new([Stream::EMPTY; BATCH]),
+            granules: [Granule::EMPTY; BATCH],
+            gains: Box::new([0.0; 608]),
+            lines: Box::new([[0.0; 608]; dsp::LANES]),
+            main: vec![0; 511 + BATCH / 2 * MAX_FRAME + huff::PAD],
+            main_len: 0,
+            long_pairs: std::array::from_fn(|n| BAND_LONG[h.rate][..n].iter().map(|&x| x as u16).sum::<u16>() / 2),
+            pow43: (0..8207).map(|i| (i as f64).powf(4.0 / 3.0) as f32).collect(),
+            gain: (0..512).map(|i| 2f64.powf((i - 400) as f64 / 4.0) as f32).collect(),
+        })
+    }
+
+    pub fn format(&self) -> Format {
+        self.format
+    }
+
+    /// Decodes the next batch and returns the number of samples per channel, 0 at the end of
+    /// the data. `out` holds one slice of `MAX_SAMPLES` per channel.
+    pub fn next(&mut self, out: &mut [&mut [f32]]) -> usize {
+        let ch = self.format.channels;
+        assert!(out.len() == ch && out.iter().all(|o| o.len() >= MAX_SAMPLES));
+
+        let mut n = 0;
+        while n < BATCH && self.frame(n) {
+            n += 2 * ch;
+        }
+        if n == 0 {
+            return 0;
+        }
+        // SAFETY: `frame` keeps every stream inside the main data, which is followed by PAD
+        // bytes, and region sizes add up to at most 288 pairs.
+        unsafe { huff::decode(&self.tables, &mut self.streams[..n], self.main.as_ptr()) };
+
+        for first in (0..n).step_by(dsp::LANES) {
+            let mut nonzero = 0;
+            let mut blocks = [Block::default(); dsp::LANES];
+            for l in 0..dsp::LANES {
+                if first + l < n {
+                    nonzero = nonzero.max(self.dequant(first + l, l));
+                    blocks[l] = self.granules[first + l].block;
+                } else {
+                    self.lines[l] = [0.0; 608];
+                }
+            }
+            for l in (0..dsp::LANES).step_by(ch) {
+                if first + l < n {
+                    if ch == 2 {
+                        nonzero = nonzero.max(self.stereo(first + l, l, nonzero));
+                    }
+                    for c in 0..ch {
+                        if self.granules[first + l + c].block.kind == 2 {
+                            self.reorder(first + l + c, l + c);
+                            nonzero = 576;
+                        }
+                    }
+                }
+            }
+            let mut pcm = [std::ptr::null_mut(); dsp::LANES];
+            for l in 0..dsp::LANES {
+                let g = (first + l) / ch;
+                pcm[l] = out[l % ch][g * 576..(g + 1) * 576].as_mut_ptr();
+            }
+            let xr = std::array::from_fn(|l| self.lines[l].as_ptr());
+            // SAFETY: the pointers cover 576 floats each, and the outputs do not overlap.
+            unsafe {
+                if ch == 2 {
+                    self.synth.run::<2>(xr, blocks, nonzero, pcm)
+                } else {
+                    self.synth.run::<1>(xr, blocks, nonzero, pcm)
+                }
+            }
+        }
+        // keep the reservoir
+        let keep = self.main_len.min(511);
+        self.main.copy_within(self.main_len - keep..self.main_len, 0);
+        self.main_len = keep;
+        n / ch * 576
+    }
+
+    /// Reads the side info and scale factors of the next frame into streams `first`...
+    fn frame(&mut self, first: usize) -> bool {
+        let ch = self.format.channels;
+        let h = loop {
+            let Some(d) = self.data.get(self.at..) else { return false };
+            if d.len() < 4 {
+                return false;
+            }
+            match header(d) {
+                Some(h) if h.rate == self.rate && h.channels == ch && h.len <= d.len() => break h,
+                _ => self.at += 1,
+            }
+        };
+        let d = &self.data[self.at..self.at + h.len];
+        self.at += h.len;
+        let side = if h.crc { 6 } else { 4 };
+        let side_len = if ch == 2 { 32 } else { 17 };
+        let mut si = [0u8; 40];
+        si[..side_len].copy_from_slice(&d[side..side + side_len]);
+        let body = &d[side + side_len..];
+        let mut b = Bits { d: &si, pos: 0 };
+
+        let back = b.get(9) as usize;
+        b.get(if ch == 2 { 3 } else { 5 });
+        let mut scfsi = [0; 2];
+        for s in &mut scfsi[..ch] {
+            *s = b.get(4);
+        }
+        let lost = back > self.main_len;
+        let mut pos = (self.main_len - back.min(self.main_len)) * 8;
+        self.main[self.main_len..self.main_len + body.len()].copy_from_slice(body);
+        self.main_len += body.len();
+
+        for i in 0..2 * ch {
+            let (gr, c, id) = (i / ch, i % ch, first + i);
+            let len = b.get(12) as usize;
+            let big = b.get(9) as usize;
+            let mut gain = b.get(8) as i32 + 190;
+            if h.ms && !h.intensity {
+                gain -= 2; // the 1/sqrt(2) of M/S stereo
+            }
+            let sfc = b.get(4) as usize;
+            let mut block = Block::default();
+            let mut select = [0; 3];
+            let mut sub_gain = [0; 3];
+            let (r0, r1);
+            if b.get(1) == 1 {
+                block.kind = b.get(2) as u8;
+                block.mixed = b.get(1) == 1;
+                select[0] = b.get(5);
+                select[1] = b.get(5);
+                sub_gain = [0; 3].map(|_: i32| b.get(3) as i32);
+                (r0, r1) = (18, 288);
+            } else {
+                select = select.map(|_| b.get(5));
+                let a = b.get(4) as usize + 1;
+                let n = a + b.get(3) as usize + 1;
+                (r0, r1) = (self.long_pairs[a] as usize, self.long_pairs[n.min(22)] as usize);
+            }
+            let preflag = b.get(1) == 1;
+            let sf_shift = b.get(1) + 1;
+            let s = &mut self.streams[id];
+            s.quad_table = b.get(1) as u8;
+            let (r0, r1) = (r0.min(big), r1.min(big));
+            s.regions = [r0 as u16, (r1 - r0) as u16, (big - r1) as u16];
+            for k in 0..3 {
+                let t = HUFF_SELECT[select[k] as usize];
+                s.table[k] = t[0];
+                s.linbits[k] = t[1];
+            }
+            let end = pos + len;
+            s.bad = lost || big > 288 || end > self.main_len * 8;
+
+            // scale factors
+            let mut m = Bits { d: &self.main, pos };
+            pos = end;
+            let mut sf = [0u8; 40];
+            if !s.bad {
+                let (l1, l2) = (SLEN[0][sfc] as u32, SLEN[1][sfc] as u32);
+                if block.kind == 2 {
+                    let n = if block.mixed { 17 } else { 18 };
+                    sf[..n].fill_with(|| m.get(l1) as u8);
+                    sf[n..n + 18].fill_with(|| m.get(l2) as u8);
+                } else {
+                    for (k, r) in [0..6, 6..11, 11..16, 16..21].into_iter().enumerate() {
+                        if gr == 1 && scfsi[c] >> (3 - k) & 1 == 1 {
+                            sf[r.clone()].copy_from_slice(&self.granules[id - ch].sf[r]);
+                        } else {
+                            let l = if k < 2 { l1 } else { l2 };
+                            sf[r].fill_with(|| m.get(l) as u8);
+                        }
+                    }
+                }
+            }
+            let s = &mut self.streams[id];
+            s.pos = m.pos as u32;
+            s.end = end as u32;
+            s.bad |= s.pos > s.end;
+            if s.bad {
+                s.regions = [0; 3];
+            }
+            self.granules[id] =
+                Granule { block, ms: h.ms, intensity: h.intensity, gain, sub_gain, preflag, sf_shift, sf };
+        }
+        true
+    }
+
+    /// One gain per line, for the bands below line `end`.
+    #[inline(always)]
+    fn fill_gains(&mut self, id: usize, end: usize) {
+        let g = &self.granules[id];
+        let out = &mut self.gains;
+        let mut at = 0;
+        // Bands are written 8 lines at a time; the next one overwrites the excess.
+        let mut band = |n: u8, exp: i32| {
+            let v = [self.gain[exp as usize & 511]; 8];
+            let stop = at + n as usize;
+            let mut i = at;
+            while i < stop.min(end) {
+                let o: &mut [f32; 8] = (&mut out[i..i + 8]).try_into().unwrap();
+                *o = v;
+                i += 8;
+            }
+            at = stop;
+            at < end
+        };
+        let long = if g.block.kind != 2 { 22 } else if g.block.mixed { 8 } else { 0 };
+        let pretab = &PRETAB[g.preflag as usize];
+        for i in 0..long {
+            let e = g.gain - ((g.sf[i] as i32 + pretab[i] as i32) << g.sf_shift);
+            if !band(BAND_LONG[self.rate][i], e) {
+                return;
+            }
+        }
+        if g.block.kind == 2 {
+            let mut k = long;
+            for i in if g.block.mixed { 3 } else { 0 }..13 {
+                for sg in g.sub_gain {
+                    if !band(BAND_SHORT[self.rate][i], g.gain - 8 * sg - ((g.sf[k] as i32) << g.sf_shift)) {
+                        return;
+                    }
+                    k += 1;
+                }
+            }
+        }
+    }
+
+    /// Table entries of stream `id` to lines of lane `l`; returns the end of the lines that may
+    /// not be 0.
+    fn dequant(&mut self, id: usize, l: usize) -> usize {
+        let s = &self.streams[id];
+        if s.bad {
+            self.lines[l].fill(0.0);
+            return 0;
+        }
+        self.fill_gains(id, 2 * s.nb_pairs as usize + 4 * s.nb_quads as usize);
+        let s = &self.streams[id];
+        let dst = &mut self.lines[l];
+        let g = self.gains.as_ptr();
+        let o = dst.as_mut_ptr();
+        // SAFETY: up to 7 pairs past the end of a region are read and written, and `pairs`,
+        // `tails`, `gains` and `lines` all have room for them. Values index `pow43` with at most
+        // 15 + 8191.
+        unsafe {
+            let sign = |v: __m256i, n: i32| {
+                let v = _mm256_sllv_epi32(v, _mm256_set1_epi32(n));
+                _mm256_castsi256_ps(_mm256_and_si256(v, _mm256_set1_epi32(i32::MIN)))
+            };
+            let m15 = _mm256_set1_epi32(15);
+            let one = _mm256_set1_epi32(1);
+            let lo = _mm256_loadu_ps(self.pow43.as_ptr());
+            let hi = _mm256_loadu_ps(self.pow43.as_ptr().add(8));
+            let small = |i: __m256i| {
+                _mm256_blendv_ps(
+                    _mm256_permutevar8x32_ps(lo, i),
+                    _mm256_permutevar8x32_ps(hi, i),
+                    _mm256_castsi256_ps(_mm256_slli_epi32(i, 28)),
+                )
+            };
+            let mut end = 0;
+            for r in 0..3 {
+                let start = end;
+                end += s.regions[r] as usize;
+                if s.table[r] == 0 {
+                    dst[2 * start..2 * end].fill(0.0);
+                    continue;
+                }
+                let lin = s.linbits[r] as i32;
+                let vlin = _mm256_set1_epi32(lin);
+                let mask = _mm256_set1_epi32((1 << lin) - 1);
+                let mut i = start;
+                while i < end {
+                    let v = _mm256_cvtepu16_epi32(_mm_loadu_si128(s.pairs.as_ptr().add(i).cast()));
+                    let mut x = _mm256_and_si256(_mm256_srli_epi32(v, 6), m15);
+                    let mut y = _mm256_and_si256(_mm256_srli_epi32(v, 10), m15);
+                    let (fx, fy);
+                    if lin > 0 {
+                        // from the last bit: sign of y, its linbits, sign of x, its linbits
+                        let mut t = _mm256_loadu_si256(s.tails.as_ptr().add(i).cast());
+                        let (nx, ny) = (_mm256_min_epi32(x, one), _mm256_min_epi32(y, one));
+                        let (bx, by) = (_mm256_cmpeq_epi32(x, m15), _mm256_cmpeq_epi32(y, m15));
+                        let sy = _mm256_and_si256(t, ny);
+                        t = _mm256_srlv_epi32(t, ny);
+                        y = _mm256_add_epi32(y, _mm256_and_si256(_mm256_and_si256(t, mask), by));
+                        t = _mm256_srlv_epi32(t, _mm256_and_si256(by, vlin));
+                        let sx = _mm256_and_si256(t, nx);
+                        t = _mm256_srlv_epi32(t, nx);
+                        x = _mm256_add_epi32(x, _mm256_and_si256(_mm256_and_si256(t, mask), bx));
+                        fx = _mm256_xor_ps(_mm256_i32gather_ps::<4>(self.pow43.as_ptr(), x), sign(sx, 31));
+                        fy = _mm256_xor_ps(_mm256_i32gather_ps::<4>(self.pow43.as_ptr(), y), sign(sy, 31));
+                    } else {
+                        fx = _mm256_xor_ps(small(x), sign(v, 17));
+                        fy = _mm256_xor_ps(small(y), sign(v, 16));
+                    }
+                    let (a, b) = (_mm256_unpacklo_ps(fx, fy), _mm256_unpackhi_ps(fx, fy));
+                    let (p, q) = (_mm256_permute2f128_ps(a, b, 0x20), _mm256_permute2f128_ps(a, b, 0x31));
+                    _mm256_storeu_ps(o.add(2 * i), _mm256_mul_ps(p, _mm256_loadu_ps(g.add(2 * i))));
+                    _mm256_storeu_ps(o.add(2 * i + 8), _mm256_mul_ps(q, _mm256_loadu_ps(g.add(2 * i + 8))));
+                    i += 8;
+                }
+            }
+            let mut at = 2 * end;
+            let mag = _mm256_setr_epi32(25, 24, 23, 22, 25, 24, 23, 22);
+            let sgn = _mm256_setr_epi32(21, 20, 19, 18, 21, 20, 19, 18);
+            for q in (0..s.nb_quads as usize).step_by(2) {
+                let e = |k: usize| _mm_set1_epi32(*s.quads.as_ptr().add(q + k) as i32);
+                let v = _mm256_setr_m128i(e(0), e(1));
+                let m = _mm256_castsi256_ps(_mm256_srai_epi32(_mm256_sllv_epi32(v, mag), 31));
+                let f = _mm256_xor_ps(_mm256_loadu_ps(g.add(at)), sign(_mm256_sllv_epi32(v, sgn), 0));
+                _mm256_storeu_ps(o.add(at), _mm256_and_ps(f, m));
+                at += 8;
+            }
+            let end = 2 * end + 4 * s.nb_quads as usize;
+            dst[end..].fill(0.0);
+            end.min(576)
+        }
+    }
+
+    /// M/S and intensity stereo on lanes `l` and `l + 1`. Returns the new end of nonzero lines.
+    fn stereo(&mut self, id: usize, l: usize, nonzero: usize) -> usize {
+        let g = self.granules[id + 1];
+        let (a, b) = self.lines.split_at_mut(l + 1);
+        let (a, b) = (&mut a[l], &mut b[0]);
+        if !g.intensity {
+            if g.ms {
+                // the lines after `nonzero` are 0 in both
+                for (x, y) in a.as_chunks_mut::<8>().0.iter_mut().zip(b.as_chunks_mut::<8>().0).take(nonzero.div_ceil(8)) {
+                    for i in 0..8 {
+                        (x[i], y[i]) = (x[i] + y[i], x[i] - y[i]);
+                    }
+                }
+            }
+            return nonzero;
+        }
+        // from the top band down, intensity until the right channel has something
+        let mut end = 576;
+        let mut one = |n: usize, found: &mut bool, sf: u8| {
+            let (a, b) = (&mut a[end - n..end], &mut b[end - n..end]);
+            end -= n;
+            *found = *found || b.iter().any(|&x| x != 0.0);
+            if !*found && sf < 7 {
+                let t = (sf as f64 * std::f64::consts::PI / 12.0).tan();
+                let (l, r) = if sf == 6 { (1.0, 0.0) } else { ((t / (1.0 + t)) as f32, (1.0 / (1.0 + t)) as f32) };
+                for (x, y) in a.iter_mut().zip(b) {
+                    (*x, *y) = (*x * l, *x * r);
+                }
+            } else if g.ms {
+                for (x, y) in a.iter_mut().zip(b) {
+                    let h = std::f32::consts::FRAC_1_SQRT_2;
+                    (*x, *y) = ((*x + *y) * h, (*x - *y) * h);
+                }
+            }
+        };
+        let mut found = [false; 3];
+        let (long, short) = match (g.block.kind, g.block.mixed) {
+            (2, false) => (0, 0),
+            (2, true) => (8, 3),
+            _ => (22, 13),
+        };
+        // the last band has no scale factor and uses the one before
+        for i in (short..13).rev() {
+            for w in (0..3).rev() {
+                let k = long + (i.min(11) - short) * 3 + w;
+                one(BAND_SHORT[self.rate][i] as usize, &mut found[w], g.sf[k]);
+            }
+        }
+        let mut found = found.contains(&true);
+        for i in (0..long).rev() {
+            one(BAND_LONG[self.rate][i] as usize, &mut found, g.sf[i.min(20)]);
+        }
+        nonzero
+    }
+
+    /// Short blocks: from one window after the other to interleaved windows.
+    fn reorder(&mut self, id: usize, l: usize) {
+        let mixed = self.granules[id].block.mixed;
+        let x = &mut self.lines[l];
+        let (mut at, first) = if mixed { (36, 3) } else { (0, 0) };
+        for &n in &BAND_SHORT[self.rate][first..] {
+            let n = n as usize;
+            let mut t = [0f32; 3 * 192];
+            for i in 0..n {
+                for w in 0..3 {
+                    t[3 * i + w] = x[at + w * n + i];
+                }
+            }
+            x[at..at + 3 * n].copy_from_slice(&t[..3 * n]);
+            at += 3 * n;
+        }
+    }
+}

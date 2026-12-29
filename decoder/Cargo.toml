@@ -1,0 +1,14 @@
+[package]
+name = "mp3lab"
+version = "0.1.0"
+edition = "2024"
+description = "MP3 decoder that trades latency for throughput: many granules at once"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
+
+[lib]
+doctest = false
