@@ -6,11 +6,17 @@ An MPEG-1, 2 and 2.5 Layer III (MP3) decoder in Rust, built for throughput on on
 - In the transforms each SIMD lane is one granule of one channel, so data is transposed once on
   the way in and once on the way out.
 
-x86-64 with AVX2, FMA and BMI2 only (`.cargo/config.toml` sets `x86-64-v3`, so build from here):
+x86-64. The default build needs AVX2, FMA and BMI2 (`.cargo/config.toml` sets `x86-64-v3`, so build from here):
 
     cargo build --release
     target/release/mp3lab bench file.mp3
     target/release/mp3lab dump file.mp3 out.f32    # interleaved 32-bit float
+
+For CPUs without AVX2, the `sse2` feature runs the transforms on 4 lanes and dequantises without
+SIMD. On an i7-1370P it keeps 55 to 80% of the speed, and its output is within 1.1e-6 of the
+default build's. The CPU is not detected at runtime, so this is a separate build:
+
+    RUSTFLAGS="-C target-cpu=x86-64" cargo build --release --features sse2
 
 `Decoder::with_options` sets:
 

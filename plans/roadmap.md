@@ -18,6 +18,16 @@ On an i7-1370P, one performance core, two songs of real music (30 December 2026)
 | FFmpeg with the Huffman patch | 3,231 / 3,220 | 2,646 / 2,729 | 2,485 / 2,509 |
 | FFmpeg | 2,364 / 2,333 | 1,896 / 1,909 | 1,825 / 1,788 |
 
+Built for baseline x86-64 (`sse2` feature, 30 December 2026), 20 real tracks, same i7. The others
+are built without SIMD.
+
+| | 128k | V0 | 320k |
+|---|--:|--:|--:|
+| `mp3lab`, SSE2 transforms | 3,620 | 3,109 | 3,030 |
+| `mp3lab`, one granule at a time, no SIMD (not kept) | 1,743 | 1,517 | 1,505 |
+| FFmpeg with the Huffman patch | 1,886 | 1,580 | 1,514 |
+| mpg123 with its patch | 1,715 | 1,347 | 1,259 |
+
 ## Next, in order
 
 1. **Real music on real machines.** Every number above comes from one synthetic track on one CPU.
@@ -32,8 +42,9 @@ On an i7-1370P, one performance core, two songs of real music (30 December 2026)
 
 - **Conformance:** run the ISO 11172-4 and 13818-4 test vectors.
 - **AVX-512:** 16 lanes, so 4 stereo frames at a time. Guess: 25 to 40% faster, on servers only.
-- **ARM (NEON):** 4 lanes hold one stereo frame. Needed for the Android app.
-- **Runtime CPU detection**, instead of building for `x86-64-v3`.
+- **ARM (NEON):** 4 lanes hold one stereo frame, the layout of `dsp_sse2.rs`. Needed for the Android app.
+- **Runtime CPU detection**, instead of building for `x86-64-v3` or with `sse2`.
+- **SSE2 dequantisation:** still scalar, and a quarter of the time in the `sse2` build.
 - **Finish or drop the FFmpeg port** of the interleaved Huffman loop. The experiment gave 1.18× at
   128k and 1.33× at 320k over the first patch, but stopped without output on the V0 file, and it
   is not in the repository.

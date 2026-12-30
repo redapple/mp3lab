@@ -1,17 +1,22 @@
 //! MPEG-1, 2 and 2.5 Layer III decoder built for throughput: it decodes several frames per batch,
 //! interleaving their Huffman codes and running the transforms across them.
 //!
-//! x86-64 with AVX2, FMA and BMI2 only for now. Damaged granules come out silent.
+//! x86-64 only for now: built for AVX2, FMA and BMI2, or for SSE2 with the `sse2` feature. Damaged granules come out silent.
 
-#[cfg(not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "bmi2")))]
-compile_error!("build with -C target-cpu=x86-64-v3 or better");
+#[cfg(all(
+    not(feature = "sse2"),
+    not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "bmi2"))
+))]
+compile_error!("build with -C target-cpu=x86-64-v3 or better, or with the sse2 feature");
 
+#[cfg_attr(feature = "sse2", path = "dsp_sse2.rs")]
 pub mod dsp;
 pub mod huff;
 mod tables;
 
 use dsp::{Block, Synth};
 use huff::{BATCH, Stream};
+#[cfg(not(feature = "sse2"))]
 use std::arch::x86_64::*;
 use tables::*;
 
@@ -703,6 +708,7 @@ impl<'a> Decoder<'a> {
 
     /// Table entries of stream `id` to lines of lane `l`; returns the end of the lines that may
     /// not be 0.
+    #[cfg(not(feature = "sse2"))]
     fn dequant(&mut self, id: usize, l: usize) -> usize {
         let s = &self.streams[id];
         if s.bad {
@@ -790,6 +796,65 @@ impl<'a> Decoder<'a> {
             dst[end..].fill(0.0);
             end.min(576)
         }
+    }
+
+    #[cfg(feature = "sse2")]
+    fn dequant(&mut self, id: usize, l: usize) -> usize {
+        let s = &self.streams[id];
+        if s.bad {
+            self.lines[l].fill(0.0);
+            return 0;
+        }
+        self.fill_gains(id, 2 * s.nb_pairs as usize + 4 * s.nb_quads as usize);
+        let s = &self.streams[id];
+        let dst = &mut self.lines[l];
+        let g = &self.gains;
+        let signed = |v: f32, sign: u32| f32::from_bits(v.to_bits() ^ sign << 31);
+        let mut end = 0;
+        for r in 0..3 {
+            let start = end;
+            end += s.regions[r] as usize;
+            if s.table[r] == 0 {
+                dst[2 * start..2 * end].fill(0.0);
+                continue;
+            }
+            let lin = s.linbits[r] as u32;
+            for i in start..end {
+                let v = s.pairs[i] as u32;
+                let (mut x, mut y) = (v >> 6 & 15, v >> 10 & 15);
+                let (sx, sy);
+                if lin > 0 {
+                    // from the last bit: sign of y, its linbits, sign of x, its linbits
+                    let mut t = s.tails[i] as u32;
+                    let (nx, ny) = (x.min(1), y.min(1));
+                    sy = t & ny;
+                    t >>= ny;
+                    if y == 15 {
+                        y += t & ((1 << lin) - 1);
+                        t >>= lin;
+                    }
+                    sx = t & nx;
+                    t >>= nx;
+                    if x == 15 {
+                        x += t & ((1 << lin) - 1);
+                    }
+                } else {
+                    (sx, sy) = (v >> 14 & 1, v >> 15 & 1);
+                }
+                dst[2 * i] = signed(self.pow43[x as usize], sx) * g[2 * i];
+                dst[2 * i + 1] = signed(self.pow43[y as usize], sy) * g[2 * i + 1];
+            }
+        }
+        let mut at = 2 * end;
+        for q in 0..s.nb_quads as usize {
+            let v = s.quads[q] as u32;
+            for j in 0..4 {
+                dst[at] = if v >> (6 + j) & 1 != 0 { signed(g[at], v >> (10 + j) & 1) } else { 0.0 };
+                at += 1;
+            }
+        }
+        dst[at..].fill(0.0);
+        at.min(576)
     }
 
     /// M/S and intensity stereo on lanes `l` and `l + 1`. Returns the new end of nonzero lines.

@@ -12,3 +12,6 @@ debug = 1
 
 [lib]
 doctest = false
+
+[features]
+sse2 = [] # 4-wide transforms, scalar dequantisation
