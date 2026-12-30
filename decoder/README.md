@@ -2,7 +2,7 @@
 
 An MPEG-1 Layer III decoder in Rust, built for throughput on one core. No dependencies.
 
-- Huffman codes of 4 granule/channel streams are decoded in one loop, 32 streams per batch.
+- Huffman codes of 4 granule/channel streams are decoded in one loop, 8 frames at a time by default.
 - In the transforms each SIMD lane is one granule of one channel, so data is transposed once on
   the way in and once on the way out.
 
@@ -11,6 +11,12 @@ x86-64 with AVX2, FMA and BMI2 only (`.cargo/config.toml` sets `x86-64-v3`, so b
     cargo build --release
     target/release/mp3lab bench file.mp3
     target/release/mp3lab dump file.mp3 out.f32    # interleaved 32-bit float
+
+`Decoder::with_batch` sets the number of frames per batch: 2 stereo frames for low latency
+(5 to 6% slower), up to 16 for bulk decoding (1 to 2% faster). The samples are the same.
+
+`scripts/race.py file.mp3...`, from the repository's root, builds FFmpeg, minimp3, dr_mp3,
+mpg123, rusty_mp3, nanomp3 and Symphonia, and compares their speed with this decoder's.
 
 Not supported: MPEG-2 and 2.5 (sample rates below 32 kHz), free format, removing the encoder
 delay, format changes inside a file. Damaged granules are silent, without concealment.

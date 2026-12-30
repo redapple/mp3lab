@@ -1,5 +1,5 @@
-//! MPEG-1 Layer III decoder built for throughput: it decodes 32 granule/channel streams per
-//! batch, interleaving their Huffman codes and running the transforms across them.
+//! MPEG-1 Layer III decoder built for throughput: it decodes several frames per batch,
+//! interleaving their Huffman codes and running the transforms across them.
 //!
 //! x86-64 with AVX2, FMA and BMI2 only for now. Damaged granules come out silent.
 
@@ -15,7 +15,7 @@ use huff::{BATCH, Stream};
 use std::arch::x86_64::*;
 use tables::*;
 
-/// Samples per channel in a full batch, stereo and mono.
+/// Samples per channel that the largest batch can hold, stereo or mono.
 pub const MAX_SAMPLES: usize = BATCH * 576;
 
 const RATES: [u32; 3] = [44100, 48000, 32000];
@@ -100,7 +100,8 @@ pub struct Decoder<'a> {
     rate: usize,
     tables: Box<huff::Tables>,
     synth: Box<Synth>,
-    streams: Box<[Stream; BATCH]>,
+    batch: usize, // streams per batch, a multiple of dsp::LANES
+    streams: Box<[Stream; BATCH]>, // a slice of `batch` is 5% slower
     granules: [Granule; BATCH],
     gains: Box<[f32; 576 + 32]>,
     lines: Box<[[f32; 576 + 32]; dsp::LANES]>,
@@ -113,8 +114,16 @@ pub struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
-    /// None if there is no MPEG-1 Layer III frame.
+    /// Decodes 8 frames per batch. None if there is no MPEG-1 Layer III frame.
     pub fn new(data: &'a [u8]) -> Option<Self> {
+        Self::with_batch(data, 8)
+    }
+
+    /// Decodes about `frames` frames per batch. The transforms work on 2 stereo or 4 mono
+    /// frames at a time, so this is rounded up to a multiple of that, and limited to
+    /// 16 stereo or 32 mono frames. The samples do not depend on it. 2 stereo frames (52 ms at
+    /// 44.1 kHz) are 5 to 6% slower than 8.
+    pub fn with_batch(data: &'a [u8], frames: usize) -> Option<Self> {
         let mut at = 0;
         if data.len() > 10 && &data[..3] == b"ID3" {
             at = 10 + data[6..10].iter().fold(0, |a, &b| a << 7 | (b & 127) as usize);
@@ -134,7 +143,9 @@ impl<'a> Decoder<'a> {
         if matches!(data.get(tag..tag + 4), Some(b"Xing" | b"Info")) {
             at += h.len;
         }
+        let batch = (frames.min(BATCH) * 2 * h.channels).next_multiple_of(dsp::LANES).clamp(dsp::LANES, BATCH);
         Some(Decoder {
+            batch,
             data,
             at,
             format: Format { sample_rate: RATES[h.rate], channels: h.channels },
@@ -145,7 +156,7 @@ impl<'a> Decoder<'a> {
             granules: [Granule::EMPTY; BATCH],
             gains: Box::new([0.0; 608]),
             lines: Box::new([[0.0; 608]; dsp::LANES]),
-            main: vec![0; 511 + BATCH / 2 * MAX_FRAME + huff::PAD],
+            main: vec![0; 511 + batch / 2 * MAX_FRAME + huff::PAD],
             main_len: 0,
             long_pairs: std::array::from_fn(|n| BAND_LONG[h.rate][..n].iter().map(|&x| x as u16).sum::<u16>() / 2),
             pow43: (0..8207).map(|i| (i as f64).powf(4.0 / 3.0) as f32).collect(),
@@ -157,14 +168,19 @@ impl<'a> Decoder<'a> {
         self.format
     }
 
+    /// Samples per channel in a full batch, at most `MAX_SAMPLES`.
+    pub fn batch_samples(&self) -> usize {
+        self.batch / self.format.channels * 576
+    }
+
     /// Decodes the next batch and returns the number of samples per channel, 0 at the end of
-    /// the data. `out` holds one slice of `MAX_SAMPLES` per channel.
+    /// the data. `out` holds one slice of at least `batch_samples()` per channel.
     pub fn next(&mut self, out: &mut [&mut [f32]]) -> usize {
         let ch = self.format.channels;
-        assert!(out.len() == ch && out.iter().all(|o| o.len() >= MAX_SAMPLES));
+        assert!(out.len() == ch && out.iter().all(|o| o.len() >= self.batch_samples()));
 
         let mut n = 0;
-        while n < BATCH && self.frame(n) {
+        while n < self.batch && self.frame(n) {
             n += 2 * ch;
         }
         if n == 0 {

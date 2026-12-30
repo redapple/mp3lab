@@ -7,8 +7,8 @@
 use crate::tables::*;
 
 pub const LANES: usize = 4;
-/// Streams per batch.
-pub const BATCH: usize = 32;
+/// Most streams per batch.
+pub const BATCH: usize = 64;
 const BITS: u32 = 11;
 const GROUP: usize = 5; // lookups per 64-bit load, 5 * 11 <= 57
 const LBITS: u32 = 12; // tables with linbits
