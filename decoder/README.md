@@ -22,6 +22,9 @@ x86-64 with AVX2, FMA and BMI2 only (`.cargo/config.toml` sets `x86-64-v3`, so b
   Up to 0.47 times the new rate it is within -100 dB of the full decode; what little is above is
   partly aliased. For models that take 16 kHz audio, resample from there.
 
+- `gapless`, on by default: removes what the encoder delay, the decoder delay and the padding add
+  at both ends, as told by the LAME tag, like FFmpeg and mpg123. `--no-gapless` on the command line.
+
 `mono` and a halved rate together take a little less than half the time of a full decode. On the
 command line, `--min-rate=16000`, or `--half` to halve every file.
 
@@ -31,7 +34,6 @@ mpg123, rusty_mp3, nanomp3 and Symphonia, and compares their speed with this dec
 `scripts/check.py file...` compares the samples with those of FFmpeg's `mp3float`, on files it
 encodes from the given audio at all nine sample rates.
 
-Not supported: free format, removing the encoder
-delay, format changes inside a file. Damaged granules are silent, without concealment.
+Not supported: free format, format changes inside a file. Damaged granules are silent, without concealment.
 
 `src/tables.rs` is made by `scripts/gen_tables.py` from FFmpeg's copies of the standard's tables.

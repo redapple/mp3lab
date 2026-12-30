@@ -30,7 +30,6 @@ On an i7-1370P, one performance core, two songs of real music (30 December 2026)
 
 ## Later
 
-- **Trim the encoder delay and padding** from the LAME tag, for gapless output.
 - **Conformance:** run the ISO 11172-4 and 13818-4 test vectors.
 - **AVX-512:** 16 lanes, so 4 stereo frames at a time. Guess: 25 to 40% faster, on servers only.
 - **ARM (NEON):** 4 lanes hold one stereo frame. Needed for the Android app.

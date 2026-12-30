@@ -30,10 +30,14 @@ pub struct Options {
     /// halves every file. The content is flat up to 0.47 times the new rate; above that, it is
     /// partly aliased.
     pub min_rate: Option<u32>,
+    /// Remove the samples that the encoder and decoder delays and the padding add at both ends,
+    /// as told by the LAME tag, so that the output lines up with what was encoded. Files without
+    /// that tag are left as they are.
+    pub gapless: bool,
 }
 impl Default for Options {
     fn default() -> Self {
-        Options { frames: 8, mono: false, min_rate: None }
+        Options { frames: 8, mono: false, min_rate: None, gapless: true }
     }
 }
 
@@ -48,6 +52,8 @@ const KBPS: [[usize; 15]; 2] = [
     [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
 ];
 const MAX_FRAME: usize = 1441;
+/// Samples by which the output of a Layer III decoder lags its input.
+const DECODER_DELAY: u64 = 529;
 /// Lines that matter at half rate: 16 subbands, and what antialiasing takes from the next one.
 const HALF_LINES: usize = 296;
 
@@ -136,6 +142,36 @@ fn lsf_ratios(sf: u8, coarse: bool) -> (f32, f32) {
     if sf & 1 == 1 { (x, 1.0) } else { (1.0, x) }
 }
 
+/// Where the sound starts and ends in the decoded samples, from a Xing/Info tag with the LAME
+/// extension. `spf` is the number of samples per frame. The end is `u64::MAX` if unknown.
+fn gapless_range(tag: &[u8], spf: u64) -> Option<(u64, u64)> {
+    let word = |at: usize| Some(u32::from_be_bytes(tag.get(at..at + 4)?.try_into().unwrap()));
+    let flags = word(4)?;
+    let mut at = 8;
+    let mut frames = None;
+    if flags & 1 != 0 {
+        frames = Some(word(at)? as u64);
+        at += 4;
+    }
+    // file size, table of contents, quality
+    for (flag, len) in [(2, 4), (4, 100), (8, 4)] {
+        if flags & flag != 0 {
+            at += len;
+        }
+    }
+    let lame = tag.get(at..at + 24)?;
+    if !matches!(&lame[..4], b"LAME" | b"Lavf" | b"Lavc") {
+        return None;
+    }
+    let delay = (lame[21] as u64) << 4 | (lame[22] >> 4) as u64;
+    let padding = (lame[22] as u64 & 15) << 8 | lame[23] as u64;
+    let end = match frames {
+        Some(n) if n > 0 => (n * spf + DECODER_DELAY).saturating_sub(padding).min(n * spf),
+        _ => u64::MAX,
+    };
+    Some((delay + DECODER_DELAY, end))
+}
+
 struct Bits<'a> {
     d: &'a [u8],
     pos: usize,
@@ -191,6 +227,8 @@ pub struct Decoder<'a> {
     short_end: usize, // for half rate, end of the short bands that are needed
     rate: usize, // as in `Header`
     per_frame: usize, // granules: 2 for MPEG-1, 1 otherwise
+    skip: u64, // output samples still to drop
+    left: u64, // output samples still to give, after those
     tables: Box<huff::Tables>,
     synth: Box<Synth>,
     batch: usize, // streams per batch, a multiple of dsp::LANES
@@ -232,7 +270,12 @@ impl<'a> Decoder<'a> {
         // a frame that describes the file holds no sound
         let lsf = h.rate >= 3;
         let tag = at + 4 + side_info_len(lsf, h.channels);
+        let mut range = (0, u64::MAX);
         if matches!(data.get(tag..tag + 4), Some(b"Xing" | b"Info")) {
+            if o.gapless {
+                let frame = &data[..data.len().min(at + h.len)];
+                range = gapless_range(&frame[tag..], if lsf { 576 } else { 1152 }).unwrap_or(range);
+            }
             at += h.len;
         }
         let channels = if o.mono { 1 } else { h.channels };
@@ -248,7 +291,16 @@ impl<'a> Decoder<'a> {
         }
         let sample_rate = RATES[h.rate % 3] >> (h.rate / 3);
         let half = o.min_rate.is_some_and(|min| sample_rate / 2 >= min);
+        let (mut start, mut end) = range;
+        if half {
+            start = start.div_ceil(2);
+            if end != u64::MAX {
+                end = end.div_ceil(2);
+            }
+        }
         Some(Decoder {
+            skip: start,
+            left: end.saturating_sub(start),
             batch,
             data,
             at,
@@ -291,6 +343,28 @@ impl<'a> Decoder<'a> {
     /// Decodes the next batch and returns the number of samples per channel, 0 at the end of
     /// the data. `out` holds one slice of at least `batch_samples()` per channel.
     pub fn next(&mut self, out: &mut [&mut [f32]]) -> usize {
+        while self.left > 0 {
+            let n = self.decode(out);
+            if n == 0 {
+                break;
+            }
+            let from = (n as u64).min(self.skip) as usize;
+            self.skip -= from as u64;
+            let n = ((n - from) as u64).min(self.left) as usize;
+            if n == 0 {
+                continue;
+            }
+            if from > 0 {
+                out.iter_mut().for_each(|o| o.copy_within(from..from + n, 0));
+            }
+            self.left -= n as u64;
+            return n;
+        }
+        0
+    }
+
+    /// `next` without the trimming.
+    fn decode(&mut self, out: &mut [&mut [f32]]) -> usize {
         let ch = self.format.channels;
         assert!(out.len() == ch && out.iter().all(|o| o.len() >= self.batch_samples()));
 

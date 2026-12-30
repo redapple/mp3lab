@@ -133,9 +133,9 @@ def samples(data):
     return a
 
 
-def ffmpeg(f):
-    # skip_manual: keep the encoder delay, as mp3lab does
-    return samples(subprocess.run([REF, "-v", "quiet", "-flags2", "skip_manual", "-c:a", "mp3float", "-i", f,
+def ffmpeg(f, gapless=False):
+    keep = [] if gapless else ["-flags2", "skip_manual"]  # keep the encoder delay
+    return samples(subprocess.run([REF, "-v", "quiet", *keep, "-c:a", "mp3float", "-i", f,
                                    "-f", "f32le", "-c:a", "pcm_f32le", "-"], capture_output=True, check=True).stdout)
 
 
@@ -175,7 +175,7 @@ def main():
         name = os.path.basename(f)
         kind = name.removesuffix(".mp3").split("-")
         kind = kind[4] if len(kind) > 4 else "plain"
-        ref, ours = ffmpeg(f), mp3lab(MP3LAB, f)
+        ref, ours = ffmpeg(f), mp3lab(MP3LAB, f, "--no-gapless")
         if ours is None:
             failed.append(f"{name}: not decoded")
             continue
@@ -183,21 +183,28 @@ def main():
         worst[kind] = max(worst.get(kind, 0), e)
         if e > LIMIT:
             failed.append(f"{name}: {len(ours)} samples for {len(ref)}, largest error {e:.1e}")
+        trimmed, expected = mp3lab(MP3LAB, f), ffmpeg(f, gapless=True)
+        if (e := error(expected, trimmed, peak(ref))) > LIMIT:
+            failed.append(f"{name}: gapless, {len(trimmed)} samples for {len(expected)}, largest error {e:.1e}")
+        # LAME was given 5 s: that many samples come back
+        channels, rate = 1 if "-mono-" in name else 2, int(name.split("-")[1])
+        if len(trimmed) != 5 * rate * channels or len(mp3lab(MP3LAB, f, "--half")) // channels not in (5 * rate // 2, (5 * rate + 1) // 2):
+            failed.append(f"{name}: gapless gives {len(trimmed) // channels} samples, not {5 * rate}")
         for frames_ in ("1", "3", "32"):
-            if mp3lab(MP3LAB, f, frames_) != ours:
+            if mp3lab(MP3LAB, f, frames_) != trimmed:
                 failed.append(f"{name}: differs with {frames_} frames per batch")
         if "-mono-" not in name:
             mixed = array.array("f", ((x + y) * 0.5 for x, y in zip(ref[::2], ref[1::2])))
-            if (e := error(mixed, mp3lab(MP3LAB, f, "--mono"), peak(ref))) > LIMIT:
+            if (e := error(mixed, mp3lab(MP3LAB, f, "--mono", "--no-gapless"), peak(ref))) > LIMIT:
                 failed.append(f"{name}: --mono, largest error {e:.1e}")
         half, limited = mp3lab(MP3LAB, f, "--half"), mp3lab(MP3LAB, f, "--min-rate=16000")
-        if limited != (half if int(name.split("-")[1]) >= 32000 else ours):
+        if limited != (half if rate >= 32000 else trimmed):
             failed.append(f"{name}: --min-rate=16000 gives the wrong output")
         if a.before:
             for args in ((), ("--mono",), ("--half",)):
                 if (old := mp3lab(a.before, f, *args)) is not None:
                     same += 1
-                    if old != mp3lab(MP3LAB, f, *args):
+                    if old != mp3lab(MP3LAB, f, *args, "--no-gapless"):
                         failed.append(f"{name} {' '.join(args)}: differs from --before")
     print(f"{len(files)} files; largest error: " + ", ".join(f"{k} {v:.1e}" for k, v in worst.items()))
     if a.before:
