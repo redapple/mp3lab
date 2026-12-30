@@ -218,7 +218,12 @@ pub struct Synth {
     ca: [[V; 8]; 2],
     short: [V; 2], // lane masks
     any_short: bool,
+    sub2: [[V; 18]; 32], // the second set of `run`
+    ovl2: [[V; 18]; 32],
 }
+
+/// Lines of up to 8 more granules, to be added to the first ones.
+pub type Second = ([*const f32; LANES], [Block; LANES]);
 
 impl Synth {
     pub fn new() -> Box<Synth> {
@@ -260,31 +265,76 @@ impl Synth {
     /// # Safety
     /// As for `transform`.
     #[inline(never)]
-    pub unsafe fn run<const CH: usize>(
-        &mut self, xr: [*const f32; LANES], blocks: [Block; LANES], nonzero: usize, pcm: [*mut f32; LANES],
+    pub unsafe fn run<const CH: usize, const HALF: bool>(
+        &mut self, xr: [*const f32; LANES], blocks: [Block; LANES], second: Option<Second>, nonzero: usize,
+        pcm: [*mut f32; LANES],
     ) {
         #[repr(align(4096))]
         struct Page(#[allow(dead_code)] std::mem::MaybeUninit<[u8; 64]>);
         let page = Page(std::mem::MaybeUninit::uninit());
         std::hint::black_box(&page);
-        unsafe { self.transform::<CH>(xr, blocks, nonzero, pcm) };
+        unsafe { self.transform::<CH, HALF>(xr, blocks, second, nonzero, pcm) };
         std::hint::black_box(&page);
     }
 
     /// Lines in, samples out, for 8 granules. `CH` is 1 or 2: with 2, even lanes are the left
-    /// channel. No line at `nonzero` or above may be other than 0.
+    /// channel. No line at `nonzero` or above may be other than 0. `second` allows a granule to
+    /// be the sum of two with different transforms.
+    ///
+    /// `HALF` drops the 16 upper subbands and gives every other sample, 288 in all. Lines from
+    /// 306 on are not read.
     ///
     /// # Safety
-    /// Each `xr` must be readable, and each `pcm` writable, for 576 floats.
+    /// Each `xr` must be readable for 576 floats, and each `pcm` writable for 576, or 288 for
+    /// `HALF`.
     #[inline(never)]
-    unsafe fn transform<const CH: usize>(
-        &mut self, xr: [*const f32; LANES], blocks: [Block; LANES], nonzero: usize, pcm: [*mut f32; LANES],
+    unsafe fn transform<const CH: usize, const HALF: bool>(
+        &mut self, xr: [*const f32; LANES], blocks: [Block; LANES], second: Option<Second>, nonzero: usize,
+        pcm: [*mut f32; LANES],
+    ) {
+        // antialiasing reaches one subband further, up and down
+        let sb = (nonzero.div_ceil(18) + 1).min(if HALF { 17 } else { 32 });
+        if let Some((xr, blocks)) = second {
+            // The overlap that came in goes with the first set; this one starts from none.
+            self.ovl2 = self.ovl;
+            let ovl_sb = self.ovl_sb;
+            self.ovl = [[zero(); 18]; 32];
+            self.ovl_sb = 0;
+            // SAFETY: as for the caller.
+            unsafe { self.lines_to_subbands::<CH, HALF>(xr, blocks, sb) };
+            self.sub2 = self.sub;
+            std::mem::swap(&mut self.ovl, &mut self.ovl2);
+            self.ovl_sb = ovl_sb;
+        }
+        // SAFETY: as for the caller.
+        unsafe { self.lines_to_subbands::<CH, HALF>(xr, blocks, sb) };
+        if second.is_some() {
+            for b in 0..32 {
+                for t in 0..18 {
+                    self.sub[b][t] = add(self.sub[b][t], self.sub2[b][t]);
+                    self.ovl[b][t] = add(self.ovl[b][t], self.ovl2[b][t]);
+                }
+            }
+        }
+        self.dct::<HALF>();
+        self.window::<CH, HALF>();
+        let n = if HALF { 288 } else { 576 };
+        unsafe {
+            for i in (0..n).step_by(8) {
+                let r = transpose(*self.out[i..].as_ptr().cast::<[V; 8]>());
+                for l in 0..LANES {
+                    _mm256_storeu_ps(pcm[l].add(i), r[l]);
+                }
+            }
+        }
+    }
+
+    unsafe fn lines_to_subbands<const CH: usize, const HALF: bool>(
+        &mut self, xr: [*const f32; LANES], blocks: [Block; LANES], sb: usize,
     ) {
         if blocks != self.blocks {
             self.set_blocks(blocks);
         }
-        // antialiasing reaches one subband further
-        let sb = (nonzero.div_ceil(18) + 1).min(32);
         unsafe {
             for i in (0..sb * 18).step_by(8) {
                 let r = transpose(xr.map(|p| _mm256_loadu_ps(p.add(i))));
@@ -292,17 +342,7 @@ impl Synth {
             }
         }
         self.antialias(sb);
-        self.imdct::<CH>(sb);
-        self.dct();
-        self.window::<CH>();
-        unsafe {
-            for i in (0..576).step_by(8) {
-                let r = transpose(*self.out[i..].as_ptr().cast::<[V; 8]>());
-                for l in 0..LANES {
-                    _mm256_storeu_ps(pcm[l].add(i), r[l]);
-                }
-            }
-        }
+        self.imdct::<CH, HALF>(sb);
     }
 
     #[inline(never)]
@@ -319,8 +359,10 @@ impl Synth {
     }
 
     #[inline(never)]
-    fn imdct<const CH: usize>(&mut self, sb: usize) {
-        for b in 0..32 {
+    fn imdct<const CH: usize, const HALF: bool>(&mut self, sb: usize) {
+        let all = if HALF { 16 } else { 32 };
+        let sb = sb.min(all);
+        for b in 0..all {
             let out = &mut self.sub[b];
             let ovl = &mut self.ovl[b];
             if b >= sb {
@@ -392,9 +434,20 @@ impl Synth {
     }
 
     #[inline(never)]
-    fn dct(&mut self) {
+    fn dct<const HALF: bool>(&mut self) {
         self.flip ^= 1;
         let z = &mut self.z[self.flip];
+        if HALF {
+            // With 16 subbands, the even outputs are a DCT of half the size, and they are all
+            // that the even samples need.
+            for t in 0..18 {
+                let y = dct2_16(std::array::from_fn(|b| self.sub[b][t]));
+                for i in 0..16 {
+                    z[i][15 + t] = y[i];
+                }
+            }
+            return;
+        }
         for t in 0..18 {
             let y = dct2_32(std::array::from_fn(|b| self.sub[b][t]));
             for i in 0..32 {
@@ -404,17 +457,20 @@ impl Synth {
     }
 
     #[inline(never)]
-    fn window<const CH: usize>(&mut self) {
+    fn window<const CH: usize, const HALF: bool>(&mut self) {
+        // n samples per time slot; row i of z is DCT output i, or 2i for HALF
+        let n = if HALF { 16 } else { 32 };
+        let (mid, step) = (n / 2, 32 / n);
         let (a, b) = self.z.split_at_mut(1);
         let (z, prev) = if self.flip == 0 { (&mut a[0], &b[0]) } else { (&mut b[0], &a[0]) };
-        for i in 0..32 {
+        for i in 0..n {
             for t in 0..15 {
                 z[i][t] = shift::<CH>(z[i][18 + t], prev[i][18 + t]);
             }
         }
-        for i in 1..16 {
-            let (za, zb) = (&z[16 + i], &z[16 - i]);
-            let c = &self.c.fir[i];
+        for i in 1..mid {
+            let (za, zb) = (&z[mid + i], &z[mid - i]);
+            let c = &self.c.fir[i * step];
             for t in 0..18 {
                 let (va, vb): (&[V; 15], &[V; 16]) =
                     (za[t + 1..t + 16].try_into().unwrap(), zb[t..t + 16].try_into().unwrap());
@@ -427,19 +483,19 @@ impl Synth {
                     s[2] = fma(cb, va[2 * j], s[2]);
                     s[3] = fma(ca, vb[2 * j], s[3]);
                 }
-                self.out[32 * t + i] = sub(s[0], s[1]);
-                self.out[32 * t + 32 - i] = add(s[2], s[3]);
+                self.out[n * t + i] = sub(s[0], s[1]);
+                self.out[n * t + n - i] = add(s[2], s[3]);
             }
         }
         for t in 0..18 {
             let mut s = [zero(); 3];
             for j in 0..8 {
-                s[0] = fma(set(self.c.fir[0][j][0]), z[16][15 + t - 2 * j], s[0]);
-                s[1] = fma(set(self.c.fir[0][j][1]), z[16][14 + t - 2 * j], s[1]);
+                s[0] = fma(set(self.c.fir[0][j][0]), z[mid][15 + t - 2 * j], s[0]);
+                s[1] = fma(set(self.c.fir[0][j][1]), z[mid][14 + t - 2 * j], s[1]);
                 s[2] = fnma(set(self.c.fir[16][j][1]), z[0][14 + t - 2 * j], s[2]);
             }
-            self.out[32 * t] = sub(s[0], s[1]);
-            self.out[32 * t + 16] = s[2];
+            self.out[n * t] = sub(s[0], s[1]);
+            self.out[n * t + mid] = s[2];
         }
     }
 }
@@ -456,7 +512,7 @@ mod tests {
     /// The standard's formulas, one granule at a time, in f64.
     struct Naive { ovl: [[f64; 18]; 32], v: Vec<[f64; 64]> }
     impl Naive {
-        fn run(&mut self, xr: &[f32], b: Block) -> Vec<f64> {
+        fn run(&mut self, xr: &[f32], b: Block, half: bool) -> Vec<f64> {
             let mut x: Vec<f64> = xr.iter().map(|&x| x as f64).collect();
             let c = [-0.6f64, -0.535, -0.33, -0.185, -0.095, -0.041, -0.0142, -0.0037];
             let nb = if b.kind != 2 { 31 } else if b.mixed { 1 } else { 0 };
@@ -495,6 +551,9 @@ mod tests {
                     self.ovl[s][t] = y[18 + t];
                 }
             }
+            if half {
+                sub.iter_mut().for_each(|s| s[16..].fill(0.0));
+            }
             let d = |n: usize| {
                 let w = crate::tables::WINDOW;
                 (if n <= 256 { w[n] } else if n % 64 != 0 { -w[512 - n] } else { w[512 - n] }) as f64 / 65536.0
@@ -509,21 +568,22 @@ mod tests {
                         + d(64 * j + 32 + i) * self.v[2 * j + 1][32 + i]).sum());
                 }
             }
-            out
+            if half { out.into_iter().step_by(2).collect() } else { out }
         }
     }
 
-    fn compare<const CH: usize>() {
+    /// `two`: every granule is the sum of two with their own block types.
+    fn compare<const CH: usize, const HALF: bool>(two: bool) {
         let mut seed = 7;
         let mut s = Synth::new();
         let mut naive: Vec<Naive> =
-            (0..CH).map(|_| Naive { ovl: [[0.0; 18]; 32], v: vec![[0.0; 64]; 16] }).collect();
+            (0..2 * CH).map(|_| Naive { ovl: [[0.0; 18]; 32], v: vec![[0.0; 64]; 16] }).collect();
         let (mut err, mut peak) = (0f64, 0f64);
         for round in 0..40 {
             let nonzero = [576, 300, 0, 90, 576, 18, 400][round % 7];
-            let mut xr = vec![[0f32; 576]; 8];
+            let mut xr = vec![[0f32; 576]; 16];
             for x in &mut xr { for v in &mut x[..nonzero] { *v = rng(&mut seed) as f32; } }
-            let blocks: [Block; 8] = std::array::from_fn(|_| {
+            let blocks: [Block; 16] = std::array::from_fn(|_| {
                 let r = ((rng(&mut seed) + 1.0) * 100.0) as u32;
                 if round % 3 == 0 { Block::default() } else {
                     let kind = (r % 4) as u8;
@@ -533,22 +593,36 @@ mod tests {
             let mut pcm = vec![[0f32; 576]; 8];
             let p: Vec<*mut f32> = pcm.iter_mut().map(|p| p.as_mut_ptr()).collect();
             unsafe {
-                s.run::<CH>(std::array::from_fn(|i| xr[i].as_ptr()), blocks, nonzero, p.try_into().unwrap());
+                let x = |first: usize| std::array::from_fn(|i| xr[first + i].as_ptr());
+                let b = |first: usize| std::array::from_fn(|i| blocks[first + i]);
+                let second = (two && round % 4 != 1).then(|| (x(8), b(8)));
+                s.run::<CH, HALF>(x(0), b(0), second, nonzero, p.try_into().unwrap());
             }
             for l in 0..8 {
-                for (a, b) in naive[l % CH].run(&xr[l], blocks[l]).iter().zip(&pcm[l]) {
+                let mut want = naive[l % CH].run(&xr[l], blocks[l], HALF);
+                if two {
+                    let silence = [0f32; 576];
+                    let x = if round % 4 != 1 { &xr[8 + l] } else { &silence };
+                    let more = naive[CH + l % CH].run(x, blocks[8 + l], HALF);
+                    want.iter_mut().zip(more).for_each(|(a, b)| *a += b);
+                }
+                for (a, b) in want.iter().zip(&pcm[l]) {
                     err = err.max((a - *b as f64).abs());
                     peak = peak.max(a.abs());
                 }
             }
         }
-        println!("{CH} channel(s): largest error {err:e}, peak {peak}");
+        println!("{CH} channel(s), half rate {HALF}, two sets {two}: largest error {err:e}, peak {peak}");
         assert!(err / peak < 1e-6, "{err} / {peak}");
     }
 
     #[test]
     fn matches_the_formulas() {
-        compare::<1>();
-        compare::<2>();
+        compare::<1, false>(false);
+        compare::<2, false>(false);
+        compare::<1, true>(false);
+        compare::<2, true>(false);
+        compare::<1, false>(true);
+        compare::<1, true>(true);
     }
 }

@@ -15,12 +15,33 @@ use huff::{BATCH, Stream};
 use std::arch::x86_64::*;
 use tables::*;
 
+#[derive(Clone, Copy, Debug)]
+pub struct Options {
+    /// Frames per batch. The transforms work on 8 granules at a time, so this is rounded up to a
+    /// multiple of 2 frames for stereo output, 4 for mono, and limited to 16 stereo or 32 mono
+    /// frames of input. The samples do not depend on it. 2 stereo frames (52 ms at 44.1 kHz)
+    /// are 5 to 6% slower than 8.
+    pub frames: usize,
+    /// Mix stereo files to (left + right) / 2, before the transforms.
+    pub mono: bool,
+    /// Give half the sample rate: the upper half of the spectrum is not decoded. The content is
+    /// flat up to 0.47 times the new rate; above that, it is partly aliased.
+    pub half_rate: bool,
+}
+impl Default for Options {
+    fn default() -> Self {
+        Options { frames: 8, mono: false, half_rate: false }
+    }
+}
+
 /// Samples per channel that the largest batch can hold, stereo or mono.
 pub const MAX_SAMPLES: usize = BATCH * 576;
 
 const RATES: [u32; 3] = [44100, 48000, 32000];
 const KBPS: [usize; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
 const MAX_FRAME: usize = 1441;
+/// Lines that matter at half rate: 16 subbands, and what antialiasing takes from the next one.
+const HALF_LINES: usize = 296;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Format {
@@ -93,10 +114,21 @@ impl Granule {
     };
 }
 
+/// Input of the transforms: 8 lanes.
+struct Group {
+    xr: [*const f32; dsp::LANES],
+    blocks: [Block; dsp::LANES],
+    second: Option<dsp::Second>,
+    nonzero: usize,
+}
+
 pub struct Decoder<'a> {
     data: &'a [u8],
     at: usize,
-    format: Format,
+    format: Format, // of the output
+    channels: usize, // of the file
+    half: bool,
+    short_end: usize, // for half rate, end of the short bands that are needed
     rate: usize,
     tables: Box<huff::Tables>,
     synth: Box<Synth>,
@@ -104,7 +136,8 @@ pub struct Decoder<'a> {
     streams: Box<[Stream; BATCH]>, // a slice of `batch` is 5% slower
     granules: [Granule; BATCH],
     gains: Box<[f32; 576 + 32]>,
-    lines: Box<[[f32; 576 + 32]; dsp::LANES]>,
+    /// By lane, or by lane and file channel when mixing to mono.
+    lines: Box<[[f32; 576 + 32]; 2 * dsp::LANES]>,
     /// Main data without headers: up to 511 bytes of reservoir, then the batch.
     main: Vec<u8>,
     main_len: usize,
@@ -114,16 +147,12 @@ pub struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
-    /// Decodes 8 frames per batch. None if there is no MPEG-1 Layer III frame.
+    /// Decodes with the default options. None if there is no MPEG-1 Layer III frame.
     pub fn new(data: &'a [u8]) -> Option<Self> {
-        Self::with_batch(data, 8)
+        Self::with_options(data, Options::default())
     }
 
-    /// Decodes about `frames` frames per batch. The transforms work on 2 stereo or 4 mono
-    /// frames at a time, so this is rounded up to a multiple of that, and limited to
-    /// 16 stereo or 32 mono frames. The samples do not depend on it. 2 stereo frames (52 ms at
-    /// 44.1 kHz) are 5 to 6% slower than 8.
-    pub fn with_batch(data: &'a [u8], frames: usize) -> Option<Self> {
+    pub fn with_options(data: &'a [u8], o: Options) -> Option<Self> {
         let mut at = 0;
         if data.len() > 10 && &data[..3] == b"ID3" {
             at = 10 + data[6..10].iter().fold(0, |a, &b| a << 7 | (b & 127) as usize);
@@ -143,19 +172,30 @@ impl<'a> Decoder<'a> {
         if matches!(data.get(tag..tag + 4), Some(b"Xing" | b"Info")) {
             at += h.len;
         }
-        let batch = (frames.min(BATCH) * 2 * h.channels).next_multiple_of(dsp::LANES).clamp(dsp::LANES, BATCH);
+        let channels = if o.mono { 1 } else { h.channels };
+        let group = dsp::LANES * h.channels / channels;
+        let batch = (o.frames.min(BATCH) * 2 * h.channels).next_multiple_of(group).clamp(group, BATCH);
+        let mut short_end = 0;
+        for n in BAND_SHORT[h.rate] {
+            if short_end < HALF_LINES {
+                short_end += 3 * n as usize;
+            }
+        }
         Some(Decoder {
             batch,
             data,
             at,
-            format: Format { sample_rate: RATES[h.rate], channels: h.channels },
+            format: Format { sample_rate: RATES[h.rate] >> o.half_rate as u32, channels },
+            channels: h.channels,
+            half: o.half_rate,
+            short_end,
             rate: h.rate,
             tables: huff::Tables::new(),
             synth: Synth::new(),
             streams: Box::new([Stream::EMPTY; BATCH]),
             granules: [Granule::EMPTY; BATCH],
             gains: Box::new([0.0; 608]),
-            lines: Box::new([[0.0; 608]; dsp::LANES]),
+            lines: Box::new([[0.0; 608]; 2 * dsp::LANES]),
             main: vec![0; 511 + batch / 2 * MAX_FRAME + huff::PAD],
             main_len: 0,
             long_pairs: std::array::from_fn(|n| BAND_LONG[h.rate][..n].iter().map(|&x| x as u16).sum::<u16>() / 2),
@@ -164,13 +204,19 @@ impl<'a> Decoder<'a> {
         })
     }
 
+    /// Of the samples that `next` gives.
     pub fn format(&self) -> Format {
         self.format
     }
 
     /// Samples per channel in a full batch, at most `MAX_SAMPLES`.
     pub fn batch_samples(&self) -> usize {
-        self.batch / self.format.channels * 576
+        self.batch / self.channels * self.granule()
+    }
+
+    /// Samples per granule.
+    fn granule(&self) -> usize {
+        if self.half { 288 } else { 576 }
     }
 
     /// Decodes the next batch and returns the number of samples per channel, 0 at the end of
@@ -181,7 +227,7 @@ impl<'a> Decoder<'a> {
 
         let mut n = 0;
         while n < self.batch && self.frame(n) {
-            n += 2 * ch;
+            n += 2 * self.channels;
         }
         if n == 0 {
             return 0;
@@ -190,42 +236,26 @@ impl<'a> Decoder<'a> {
         // bytes, and region sizes add up to at most 288 pairs.
         unsafe { huff::decode(&self.tables, &mut self.streams[..n], self.main.as_ptr()) };
 
-        for first in (0..n).step_by(dsp::LANES) {
-            let mut nonzero = 0;
-            let mut blocks = [Block::default(); dsp::LANES];
-            for l in 0..dsp::LANES {
-                if first + l < n {
-                    nonzero = nonzero.max(self.dequant(first + l, l));
-                    blocks[l] = self.granules[first + l].block;
-                } else {
-                    self.lines[l] = [0.0; 608];
-                }
-            }
-            for l in (0..dsp::LANES).step_by(ch) {
-                if first + l < n {
-                    if ch == 2 {
-                        nonzero = nonzero.max(self.stereo(first + l, l, nonzero));
-                    }
-                    for c in 0..ch {
-                        if self.granules[first + l + c].block.kind == 2 {
-                            self.reorder(first + l + c, l + c);
-                            nonzero = 576;
-                        }
-                    }
-                }
-            }
+        let granules = n / self.channels;
+        let samples = self.granule();
+        for first in (0..granules).step_by(dsp::LANES / ch) {
+            let count = (granules - first).min(dsp::LANES / ch);
+            let mut group = if ch < self.channels { self.mixed_group(first, count) } else { self.group(first, count) };
+            group.nonzero = group.nonzero.min(576);
             let mut pcm = [std::ptr::null_mut(); dsp::LANES];
             for l in 0..dsp::LANES {
-                let g = (first + l) / ch;
-                pcm[l] = out[l % ch][g * 576..(g + 1) * 576].as_mut_ptr();
+                let g = first + l / ch;
+                pcm[l] = out[l % ch][g * samples..(g + 1) * samples].as_mut_ptr();
             }
-            let xr = std::array::from_fn(|l| self.lines[l].as_ptr());
-            // SAFETY: the pointers cover 576 floats each, and the outputs do not overlap.
+            let Group { xr, blocks, second, nonzero } = group;
+            // SAFETY: `xr` points to arrays of `lines`, `pcm` covers one granule of samples for
+            // each lane, and these do not overlap.
             unsafe {
-                if ch == 2 {
-                    self.synth.run::<2>(xr, blocks, nonzero, pcm)
-                } else {
-                    self.synth.run::<1>(xr, blocks, nonzero, pcm)
+                match (ch, self.half) {
+                    (2, false) => self.synth.run::<2, false>(xr, blocks, second, nonzero, pcm),
+                    (2, true) => self.synth.run::<2, true>(xr, blocks, second, nonzero, pcm),
+                    (_, false) => self.synth.run::<1, false>(xr, blocks, second, nonzero, pcm),
+                    (_, true) => self.synth.run::<1, true>(xr, blocks, second, nonzero, pcm),
                 }
             }
         }
@@ -233,12 +263,94 @@ impl<'a> Decoder<'a> {
         let keep = self.main_len.min(511);
         self.main.copy_within(self.main_len - keep..self.main_len, 0);
         self.main_len = keep;
-        n / ch * 576
+        granules * samples
+    }
+
+    /// Lines of `count` granules from `first` on, one channel per lane.
+    fn group(&mut self, first: usize, count: usize) -> Group {
+        let ch = self.channels;
+        let mut nonzero = 0;
+        let mut blocks = [Block::default(); dsp::LANES];
+        for l in 0..dsp::LANES {
+            if l < count * ch {
+                nonzero = nonzero.max(self.dequant(first * ch + l, l));
+                blocks[l] = self.granules[first * ch + l].block;
+            } else {
+                self.lines[l] = [0.0; 608];
+            }
+        }
+        for l in (0..count * ch).step_by(ch) {
+            let id = first * ch + l;
+            if ch == 2 {
+                nonzero = nonzero.max(self.stereo(id, l, nonzero));
+            }
+            for c in 0..ch {
+                if self.granules[id + c].block.kind == 2 {
+                    self.reorder(id + c, l + c);
+                    nonzero = 576;
+                }
+            }
+        }
+        Group { xr: std::array::from_fn(|l| self.lines[l].as_ptr()), blocks, second: None, nonzero }
+    }
+
+    /// The same for a stereo file mixed to mono, one granule per lane.
+    fn mixed_group(&mut self, first: usize, count: usize) -> Group {
+        let mut nonzero = 0;
+        let mut blocks = [[Block::default(); dsp::LANES]; 2];
+        let mut two = [false; dsp::LANES];
+        for l in 0..dsp::LANES {
+            let (id, at) = (2 * (first + l), 2 * l);
+            if l >= count {
+                self.lines[at] = [0.0; 608];
+                continue;
+            }
+            let b = [self.granules[id].block, self.granules[id + 1].block];
+            blocks[0][l] = b[0];
+            let mut end = self.dequant(id, at);
+            if self.streams[id + 1].skip {
+                // mid of M/S stereo: with its gain, already (left + right) / 2
+                if b[0].kind == 2 {
+                    self.reorder(id, at);
+                    end = 576;
+                }
+            } else {
+                end = end.max(self.dequant(id + 1, at + 1));
+                end = end.max(self.stereo(id, at, end));
+                let [x, y] = &mut self.lines[at..at + 2] else { unreachable!() };
+                if b[0] == b[1] {
+                    for (x, y) in x.iter_mut().zip(y) {
+                        *x = (*x + *y) * 0.5;
+                    }
+                } else {
+                    // different transforms: they can only be added after the IMDCT
+                    x.iter_mut().chain(y).for_each(|x| *x *= 0.5);
+                    blocks[1][l] = b[1];
+                    two[l] = true;
+                }
+                for c in 0..if b[0] == b[1] { 1 } else { 2 } {
+                    if b[c].kind == 2 {
+                        self.reorder(id + c, at + c);
+                        end = 576;
+                    }
+                }
+            }
+            nonzero = nonzero.max(end);
+        }
+        static SILENCE: [f32; 576] = [0.0; 576];
+        let second =
+            std::array::from_fn(|l| if two[l] { self.lines[2 * l + 1].as_ptr() } else { SILENCE.as_ptr() });
+        Group {
+            xr: std::array::from_fn(|l| self.lines[2 * l].as_ptr()),
+            blocks: blocks[0],
+            second: two.contains(&true).then_some((second, blocks[1])),
+            nonzero,
+        }
     }
 
     /// Reads the side info and scale factors of the next frame into streams `first`...
     fn frame(&mut self, first: usize) -> bool {
-        let ch = self.format.channels;
+        let ch = self.channels;
         let h = loop {
             let Some(d) = self.data.get(self.at..) else { return false };
             if d.len() < 4 {
@@ -331,6 +443,17 @@ impl<'a> Decoder<'a> {
                 }
             }
             let s = &mut self.streams[id];
+            s.skip = false;
+            s.lines = 576;
+            // Intensity stereo depends on where the right channel ends, so it needs all lines.
+            if self.half && !h.intensity {
+                s.lines = if block.kind == 2 { self.short_end } else { HALF_LINES } as u16;
+                let mut left = s.lines / 2;
+                for r in &mut s.regions {
+                    *r = (*r).min(left);
+                    left -= *r;
+                }
+            }
             s.pos = m.pos as u32;
             s.end = end as u32;
             s.bad |= s.pos > s.end;
@@ -339,6 +462,12 @@ impl<'a> Decoder<'a> {
             }
             self.granules[id] =
                 Granule { block, ms: h.ms, intensity: h.intensity, gain, sub_gain, preflag, sf_shift, sf };
+        }
+        if ch > self.format.channels && h.ms && !h.intensity {
+            for i in [first, first + 2] {
+                // the side channel cancels out
+                self.streams[i + 1].skip = self.granules[i].block == self.granules[i + 1].block;
+            }
         }
         true
     }

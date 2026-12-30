@@ -146,6 +146,10 @@ pub struct Stream {
     pub table: [u8; 3],
     pub linbits: [u8; 3],
     pub quad_table: u8,
+    /// Lines wanted: 576, or less if the caller has cut `regions` and drops the rest.
+    pub lines: u16,
+    /// Leave this stream out: its lines are not needed.
+    pub skip: bool,
     pub nb_quads: u16,
     pub nb_pairs: u16, // decoded so far
     region: u8,
@@ -156,7 +160,7 @@ pub struct Stream {
 impl Stream {
     pub const EMPTY: Stream = Stream {
         pairs: [0; 304], quads: [0; 160], tails: [0; 304], pos: 0, end: 0, regions: [0; 3], table: [0; 3],
-        linbits: [0; 3], quad_table: 0, nb_quads: 0, nb_pairs: 0, region: 0, bad: false,
+        linbits: [0; 3], quad_table: 0, lines: 576, skip: false, nb_quads: 0, nb_pairs: 0, region: 0, bad: false,
     };
 }
 
@@ -211,7 +215,7 @@ pub unsafe fn decode(t: &Tables, st: &mut [Stream], buf: *const u8) {
         s.region = 0;
         s.nb_pairs = 0;
         s.nb_quads = 0;
-        if !s.bad {
+        if !s.bad && !s.skip {
             enqueue(&mut q, s, i);
         }
     }
@@ -422,7 +426,12 @@ unsafe fn quads(t: &Tables, st: &mut [Stream], buf: *const u8) {
         while next < st.len() {
             let s = &mut st[next];
             next += 1;
-            let max = (576 - 2 * s.nb_pairs as usize) / 4;
+            if s.skip {
+                continue;
+            }
+            // whole granules round down, cut ones up
+            let left = (s.lines as usize).saturating_sub(2 * s.nb_pairs as usize);
+            let max = if s.lines == 576 { left / 4 } else { left.div_ceil(4) };
             s.bad |= s.pos > s.end;
             if !s.bad && max > 0 && s.pos < s.end {
                 *live += 1;
@@ -461,7 +470,7 @@ unsafe fn quads(t: &Tables, st: &mut [Stream], buf: *const u8) {
                             o = o.add(1);
                         }
                         // a last quad past the end is dropped, unless it fills the granule
-                        if p > l.end && o < l.stop {
+                        if p > l.end && (o < l.stop || s.lines != 576) {
                             o = o.sub(1);
                         }
                         s.nb_quads = o.offset_from(s.quads.as_ptr()) as u16;

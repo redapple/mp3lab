@@ -12,8 +12,17 @@ x86-64 with AVX2, FMA and BMI2 only (`.cargo/config.toml` sets `x86-64-v3`, so b
     target/release/mp3lab bench file.mp3
     target/release/mp3lab dump file.mp3 out.f32    # interleaved 32-bit float
 
-`Decoder::with_batch` sets the number of frames per batch: 2 stereo frames for low latency
-(5 to 6% slower), up to 16 for bulk decoding (1 to 2% faster). The samples are the same.
+`Decoder::with_options` sets:
+
+- `frames`, the number of frames per batch: 2 stereo frames for low latency (5 to 6% slower than
+  the default of 8), up to 16 for bulk decoding (1 to 2% faster). The samples are the same.
+- `mono`, to mix stereo to (left + right) / 2. The side channel of M/S frames is not decoded.
+- `half_rate`, to decode only the lower half of the spectrum: 22.05 kHz from a 44.1 kHz file.
+  Up to 0.47 times the new rate it is within -100 dB of the full decode; what little is above is
+  partly aliased. For models that take 16 kHz audio, resample from there.
+
+`mono` and `half_rate` together take a little less than half the time of a full decode
+(`--mono --half` on the command line).
 
 `scripts/race.py file.mp3...`, from the repository's root, builds FFmpeg, minimp3, dr_mp3,
 mpg123, rusty_mp3, nanomp3 and Symphonia, and compares their speed with this decoder's.

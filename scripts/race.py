@@ -56,14 +56,14 @@ def build():
             sh([cc, "-O3", "-w", *flags, "-I", W + "/minimp3", "-I", W + "/dr_libs", "-I", W + "/mpg123/src/include",
                 os.path.join(ROOT, "bench/race/cbench.c"), m + "/src/libmpg123/libmpg123.a", "-lm", "-o", exe], "c")
             runs += [(n, f"{cc} {v}", [exe, n]) for n in ("minimp3", "dr_mp3")]
-    runs.append(("mpg123", ccs[0], [exe, "mpg123"]))
+    runs += [(n, ccs[0], [exe, n]) for n in ("mpg123", "mpg123-mono-half")]
 
     print("building: Rust decoders", flush=True)
     for v, cpu in (("base", "x86-64"), ("v3", "x86-64-v3")):
         t = os.path.join(W, "rust-" + v)
         sh(["cargo", "build", "--release", "--locked", "--target-dir", t] + (["--features", "ours"] if v == "v3" else []),
            "rust", os.path.join(ROOT, "bench/race"), {"RUSTFLAGS": "-C target-cpu=" + cpu})
-        names = ["rusty_mp3", "nanomp3", "symphonia"] + (["mp3lab", "mp3lab-2"] if v == "v3" else [])
+        names = ["rusty_mp3", "nanomp3", "symphonia"] + (["mp3lab", "mp3lab-2", "mp3lab-mono-half"] if v == "v3" else [])
         runs += [(n, v, [t + "/release/race", n]) for n in names]
 
     print("building: FFmpeg, stock and patched", flush=True)
@@ -113,8 +113,13 @@ def main():
         if not secs or not best:
             print("  FFmpeg could not decode this file\n")
             continue
-        for name, (ms, variant) in sorted(best.items(), key=lambda x: x[1]):
-            print(f"  {ours.get(name, name):18} {ms:9.2f} ms {secs * 1000 / ms:7.0f}x   {variant}")
+        for half in (False, True):
+            if half:
+                print("  mixed to mono, at half the sample rate:")
+            for name, (ms, variant) in sorted(best.items(), key=lambda x: x[1]):
+                if name.endswith("-mono-half") == half:
+                    name = ours.get(name, name).removesuffix("-mono-half")
+                    print(f"  {name:18} {ms:9.2f} ms {secs * 1000 / ms:7.0f}x   {variant}")
         for name in {n for n, _, _ in runs} - set(best):
             print(f"  {ours.get(name, name):18} could not decode this file")
         print()

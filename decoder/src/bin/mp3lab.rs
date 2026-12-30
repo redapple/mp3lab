@@ -1,22 +1,29 @@
 //! mp3lab bench file.mp3 [reps] [frames]    best time to decode a file held in memory, one thread
 //! mp3lab dump  file.mp3 out.f32 [frames]   interleaved 32-bit float samples
 //!
-//! `frames` is the number of frames per batch, 8 by default.
+//! `frames` is the number of frames per batch, 8 by default. `--mono` mixes stereo to mono and
+//! `--half` gives half the sample rate, both for less work.
 
-use mp3lab::{Decoder, MAX_SAMPLES};
+use mp3lab::{Decoder, MAX_SAMPLES, Options};
 use std::io::Write;
 use std::time::Instant;
 
 fn main() {
-    let a: Vec<String> = std::env::args().collect();
+    let (flags, a): (Vec<String>, Vec<String>) = std::env::args().partition(|a| a.starts_with("--"));
+    if let Some(f) = flags.iter().find(|f| *f != "--mono" && *f != "--half") {
+        eprintln!("unknown option {f}");
+        std::process::exit(2);
+    }
     if a.len() < 3 {
-        eprintln!("usage: mp3lab bench file.mp3 [reps] [frames] | mp3lab dump file.mp3 out.f32 [frames]");
+        eprintln!("usage: mp3lab bench file.mp3 [reps] [frames] | mp3lab dump file.mp3 out.f32 [frames]; options: --mono --half");
         std::process::exit(2);
     }
     let frames = a.get(4).map_or(8, |f| f.parse().expect("frames: a number"));
+    let has = |f: &str| flags.iter().any(|x| x == f);
+    let options = Options { frames, mono: has("--mono"), half_rate: has("--half") };
     let data = std::fs::read(&a[2]).expect("cannot read the file");
     let mut bufs = [vec![0f32; MAX_SAMPLES], vec![0f32; MAX_SAMPLES]];
-    let Some(d) = Decoder::with_batch(&data, frames) else {
+    let Some(d) = Decoder::with_options(&data, options) else {
         eprintln!("no MPEG-1 Layer III frame in {}", a[2]);
         std::process::exit(1);
     };
@@ -48,7 +55,7 @@ fn main() {
         let mut n = 0;
         for _ in 0..a.get(3).map_or(15, |r| r.parse().unwrap()) {
             let t = Instant::now();
-            let d = Decoder::with_batch(&data, frames).unwrap();
+            let d = Decoder::with_options(&data, options).unwrap();
             init = init.min(t.elapsed().as_secs_f64());
             let t = Instant::now();
             n = run(d, &mut |b, _| {
