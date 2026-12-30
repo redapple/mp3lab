@@ -23,7 +23,7 @@ On an i7-1370P, one performance core, two songs of real music (30 December 2026)
 1. **Real music on real machines.** Every number above comes from one synthetic track on one CPU.
    Run `scripts/race.py --core 0` on the i7-1370P and the Ryzen 7 7730U with a 128k, a V0 and a
    320k track. This can change the rest of the list. Done on the i7 (above), the Ryzen is left.
-2. **MPEG-2 and 2.5:** done but for the half-rate option, see [mpeg2.md](mpeg2.md).
+2. **MPEG-2 and 2.5:** done, see [mpeg2.md](mpeg2.md).
 3. **Resampling to 16 kHz**, for Whisper and similar models: from 22.05 or 24 kHz, after the
    half-rate decode. Compare the whole path with `ffmpeg -ac 1 -ar 16000`, for speed and for
    the model's transcripts.

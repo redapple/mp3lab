@@ -1,6 +1,6 @@
 # Plan: MPEG-2 and MPEG-2.5 support
 
-**Status:** steps 1 to 5 done; step 6 waits for a decision. **Branch:** `rust-decoder`.
+**Status:** done. **Branch:** `rust-decoder`.
 
 ## Goal
 
@@ -75,9 +75,10 @@ should need work; `huff.rs` and `dsp.rs` should not.
 
 `--half` on a 22.05 kHz file gives 11.025 kHz, which loses speech that a 16 kHz model needs.
 
-- [ ] **To decide:** replace `half_rate: bool` with `min_rate: Option<u32>`, which halves only if
+- [x] Replace `half_rate: bool` with `min_rate: Option<u32>`, which halves only if
       the result stays at or above it. With 16000: 44.1 → 22.05, 48 → 24, 32 → 16, and
-      24, 22.05 and 16 kHz files stay as they are. Suggested.
+      24, 22.05 and 16 kHz files stay as they are. `--min-rate=HZ` on the command line; `--half` is
+      `--min-rate=0`.
 
 ## Checks
 

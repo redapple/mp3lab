@@ -190,7 +190,9 @@ def main():
             mixed = array.array("f", ((x + y) * 0.5 for x, y in zip(ref[::2], ref[1::2])))
             if (e := error(mixed, mp3lab(MP3LAB, f, "--mono"), peak(ref))) > LIMIT:
                 failed.append(f"{name}: --mono, largest error {e:.1e}")
-        mp3lab(MP3LAB, f, "--half")
+        half, limited = mp3lab(MP3LAB, f, "--half"), mp3lab(MP3LAB, f, "--min-rate=16000")
+        if limited != (half if int(name.split("-")[1]) >= 32000 else ours):
+            failed.append(f"{name}: --min-rate=16000 gives the wrong output")
         if a.before:
             for args in ((), ("--mono",), ("--half",)):
                 if (old := mp3lab(a.before, f, *args)) is not None:

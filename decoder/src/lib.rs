@@ -25,13 +25,15 @@ pub struct Options {
     pub frames: usize,
     /// Mix stereo files to (left + right) / 2, before the transforms.
     pub mono: bool,
-    /// Give half the sample rate: the upper half of the spectrum is not decoded. The content is
-    /// flat up to 0.47 times the new rate; above that, it is partly aliased.
-    pub half_rate: bool,
+    /// Give half the sample rate if that is at least this many Hz: the upper half of the spectrum
+    /// is not decoded. With 16000, 44.1, 48 and 32 kHz files are halved, lower rates are not. 0
+    /// halves every file. The content is flat up to 0.47 times the new rate; above that, it is
+    /// partly aliased.
+    pub min_rate: Option<u32>,
 }
 impl Default for Options {
     fn default() -> Self {
-        Options { frames: 8, mono: false, half_rate: false }
+        Options { frames: 8, mono: false, min_rate: None }
     }
 }
 
@@ -244,13 +246,15 @@ impl<'a> Decoder<'a> {
                 short_end += 3 * n as usize;
             }
         }
+        let sample_rate = RATES[h.rate % 3] >> (h.rate / 3);
+        let half = o.min_rate.is_some_and(|min| sample_rate / 2 >= min);
         Some(Decoder {
             batch,
             data,
             at,
-            format: Format { sample_rate: RATES[h.rate % 3] >> (h.rate / 3) >> o.half_rate as u32, channels },
+            format: Format { sample_rate: sample_rate >> half as u32, channels },
             channels: h.channels,
-            half: o.half_rate,
+            half,
             short_end,
             rate: h.rate,
             per_frame,

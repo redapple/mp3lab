@@ -64,7 +64,7 @@ fn main() {
         #[cfg(feature = "ours")] "mp3lab" => ours(d, Default::default(), s),
         #[cfg(feature = "ours")] "mp3lab-2" => ours(d, mp3lab::Options { frames: 2, ..Default::default() }, s),
         #[cfg(feature = "ours")] "mp3lab-mono-half" =>
-            ours(d, mp3lab::Options { mono: true, half_rate: true, ..Default::default() }, s),
+            ours(d, mp3lab::Options { mono: true, min_rate: Some(0), ..Default::default() }, s),
         n => panic!("unknown decoder {n}"),
     };
     if a.len() > 4 {

@@ -2,7 +2,8 @@
 //! mp3lab dump  file.mp3 out.f32 [frames]   interleaved 32-bit float samples
 //!
 //! `frames` is the number of frames per batch, 8 by default. `--mono` mixes stereo to mono and
-//! `--half` gives half the sample rate, both for less work.
+//! `--half` gives half the sample rate, both for less work. `--min-rate=16000` halves the rate only
+//! of files where the result is at least that.
 
 use mp3lab::{Decoder, MAX_SAMPLES, Options};
 use std::io::Write;
@@ -10,17 +11,27 @@ use std::time::Instant;
 
 fn main() {
     let (flags, a): (Vec<String>, Vec<String>) = std::env::args().partition(|a| a.starts_with("--"));
-    if let Some(f) = flags.iter().find(|f| *f != "--mono" && *f != "--half") {
-        eprintln!("unknown option {f}");
-        std::process::exit(2);
+    let mut min_rate = None;
+    let mut mono = false;
+    for f in &flags {
+        match f.as_str() {
+            "--mono" => mono = true,
+            "--half" => min_rate = min_rate.or(Some(0)),
+            _ => match f.strip_prefix("--min-rate=").and_then(|v| v.parse().ok()) {
+                Some(v) => min_rate = Some(v),
+                None => {
+                    eprintln!("unknown option {f}");
+                    std::process::exit(2);
+                }
+            },
+        }
     }
     if a.len() < 3 {
-        eprintln!("usage: mp3lab bench file.mp3 [reps] [frames] | mp3lab dump file.mp3 out.f32 [frames]; options: --mono --half");
+        eprintln!("usage: mp3lab bench file.mp3 [reps] [frames] | mp3lab dump file.mp3 out.f32 [frames]; options: --mono --half --min-rate=HZ");
         std::process::exit(2);
     }
     let frames = a.get(4).map_or(8, |f| f.parse().expect("frames: a number"));
-    let has = |f: &str| flags.iter().any(|x| x == f);
-    let options = Options { frames, mono: has("--mono"), half_rate: has("--half") };
+    let options = Options { frames, mono, min_rate };
     let data = std::fs::read(&a[2]).expect("cannot read the file");
     let mut bufs = [vec![0f32; MAX_SAMPLES], vec![0f32; MAX_SAMPLES]];
     let Some(d) = Decoder::with_options(&data, options) else {
