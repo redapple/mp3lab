@@ -1,6 +1,23 @@
 # mp3lab
 
-Experiments on faster MP3 decoding in FFmpeg.
+Experiments on faster MP3 decoding: a patch for FFmpeg, and a decoder written in Rust.
+
+## Rust decoder
+
+[`decoder/`](decoder/README.md) decodes MPEG-1, 2 and 2.5 Layer III, several frames at a time.
+It needs x86-64: AVX2 by default, or SSE2 as a separate build. There is no ARM version yet.
+
+One performance core of an i7-1370P, AVX2 build, 100 music tracks, times realtime:
+
+| Decoder | 128k | V0 | 320k |
+|---------|-----:|---:|-----:|
+| `mp3lab` | 6729x | 5740x | 5542x |
+| FFmpeg with the patch below | 3300x | 2661x | 2445x |
+| FFmpeg | 2430x | 1888x | 1775x |
+| mpg123 | 2049x | 1420x | 1295x |
+
+`scripts/race.py file.mp3...` compares it with more decoders on your machine, and
+`scripts/check.py file...` compares its output with FFmpeg's. Plans and findings are in `plans/`.
 
 ## Huffman decoding patch
 
