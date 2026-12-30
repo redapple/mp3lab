@@ -1,4 +1,4 @@
-//! MPEG-1 Layer III decoder built for throughput: it decodes several frames per batch,
+//! MPEG-1, 2 and 2.5 Layer III decoder built for throughput: it decodes several frames per batch,
 //! interleaving their Huffman codes and running the transforms across them.
 //!
 //! x86-64 with AVX2, FMA and BMI2 only for now. Damaged granules come out silent.
@@ -17,7 +17,8 @@ use tables::*;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Options {
-    /// Frames per batch. The transforms work on 8 granules at a time, so this is rounded up to a
+    /// MPEG-1 frames per batch. MPEG-2 and 2.5 frames are half as long, so a batch holds twice as
+    /// many. The transforms work on 8 granules at a time, so this is rounded up to a
     /// multiple of 2 frames for stereo output, 4 for mono, and limited to 16 stereo or 32 mono
     /// frames of input. The samples do not depend on it. 2 stereo frames (52 ms at 44.1 kHz)
     /// are 5 to 6% slower than 8.
@@ -37,8 +38,13 @@ impl Default for Options {
 /// Samples per channel that the largest batch can hold, stereo or mono.
 pub const MAX_SAMPLES: usize = BATCH * 576;
 
+/// Of MPEG-1; MPEG-2 has half of these, MPEG-2.5 a quarter.
 const RATES: [u32; 3] = [44100, 48000, 32000];
-const KBPS: [usize; 15] = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+/// MPEG-1, then MPEG-2 and 2.5.
+const KBPS: [[usize; 15]; 2] = [
+    [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320],
+    [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160],
+];
 const MAX_FRAME: usize = 1441;
 /// Lines that matter at half rate: 16 subbands, and what antialiasing takes from the next one.
 const HALF_LINES: usize = 296;
@@ -51,6 +57,7 @@ pub struct Format {
 
 #[derive(Clone, Copy)]
 struct Header {
+    /// 0 to 8: the rates of MPEG-1, 2 and 2.5, as in the band tables.
     rate: usize,
     channels: usize,
     len: usize,
@@ -61,23 +68,70 @@ struct Header {
 
 fn header(d: &[u8]) -> Option<Header> {
     let h = d.get(..4)?;
-    if h[0] != 0xff || h[1] & 0xfe != 0xfa {
+    // 11 bits of sync word, then Layer III
+    if h[0] != 0xff || h[1] & 0xe6 != 0xe2 {
         return None;
     }
-    let kbps = *KBPS.get(h[2] as usize >> 4)?;
+    let version = match h[1] >> 3 & 3 {
+        3 => 0, // MPEG-1
+        2 => 1, // MPEG-2
+        0 => 2, // MPEG-2.5
+        _ => return None,
+    };
+    let lsf = (version > 0) as usize;
+    let kbps = *KBPS[lsf].get(h[2] as usize >> 4)?;
     let rate = h[2] as usize >> 2 & 3;
     if kbps == 0 || rate == 3 {
         return None;
     }
     let joint = h[3] >> 6 == 1;
     Some(Header {
-        rate,
+        rate: rate + 3 * version,
         channels: if h[3] >> 6 == 3 { 1 } else { 2 },
-        len: 144_000 * kbps / RATES[rate] as usize + (h[2] as usize >> 1 & 1),
+        len: (144_000 >> lsf) * kbps / (RATES[rate] >> version) as usize + (h[2] as usize >> 1 & 1),
         crc: h[1] & 1 == 0,
         ms: joint && h[3] & 0x20 != 0,
         intensity: joint && h[3] & 0x10 != 0,
     })
+}
+
+fn side_info_len(lsf: bool, channels: usize) -> usize {
+    match (lsf, channels) {
+        (false, 2) => 32,
+        (false, _) | (true, 2) => 17,
+        (true, _) => 9,
+    }
+}
+
+/// MPEG-2 `scalefac_compress` to the row of `LSF_NSF` and the length of each group. `right` is for
+/// the right channel of intensity stereo.
+fn lsf_lengths(sfc: usize, right: bool) -> (usize, [u32; 4]) {
+    let v = if right { sfc >> 1 } else { sfc } as u32;
+    if right {
+        match v {
+            0..180 => (3, [v / 36, v / 6 % 6, v % 6, 0]),
+            180..244 => (4, [(v - 180) >> 4, (v - 180) >> 2 & 3, (v - 180) & 3, 0]),
+            _ => (5, [(v - 244) / 3, (v - 244) % 3, 0, 0]),
+        }
+    } else {
+        match v {
+            0..400 => (0, [(v >> 4) / 5, (v >> 4) % 5, v >> 2 & 3, v & 3]),
+            400..500 => (1, [((v - 400) >> 2) / 5, ((v - 400) >> 2) % 5, (v - 400) & 3, 0]),
+            _ => (2, [(v - 500) / 3, (v - 500) % 3, 0, 0]),
+        }
+    }
+}
+
+/// Left and right shares of an MPEG-1 intensity position, 0 to 6.
+fn ratios(sf: u8) -> (f32, f32) {
+    let t = (sf as f64 * std::f64::consts::PI / 12.0).tan();
+    if sf == 6 { (1.0, 0.0) } else { ((t / (1.0 + t)) as f32, (1.0 / (1.0 + t)) as f32) }
+}
+
+/// The same for MPEG-2: odd positions lower the left channel, even ones the right.
+fn lsf_ratios(sf: u8, coarse: bool) -> (f32, f32) {
+    let x = 2f64.powf(-((sf as u32).div_ceil(2) as f64) / if coarse { 2.0 } else { 4.0 }) as f32;
+    if sf & 1 == 1 { (x, 1.0) } else { (1.0, x) }
 }
 
 struct Bits<'a> {
@@ -106,11 +160,15 @@ struct Granule {
     preflag: bool,
     sf_shift: u32,
     sf: [u8; 40],
+    /// MPEG-2, right channel of intensity stereo: the scale factors that are not positions, as
+    /// bits, and whether the ratios step by 2^(-1/2) instead of 2^(-1/4).
+    illegal: u64,
+    coarse: bool,
 }
 impl Granule {
     const EMPTY: Granule = Granule {
         block: Block { kind: 0, mixed: false }, ms: false, intensity: false, gain: 0, sub_gain: [0; 3],
-        preflag: false, sf_shift: 0, sf: [0; 40],
+        preflag: false, sf_shift: 0, sf: [0; 40], illegal: 0, coarse: false,
     };
 }
 
@@ -129,7 +187,8 @@ pub struct Decoder<'a> {
     channels: usize, // of the file
     half: bool,
     short_end: usize, // for half rate, end of the short bands that are needed
-    rate: usize,
+    rate: usize, // as in `Header`
+    per_frame: usize, // granules: 2 for MPEG-1, 1 otherwise
     tables: Box<huff::Tables>,
     synth: Box<Synth>,
     batch: usize, // streams per batch, a multiple of dsp::LANES
@@ -147,7 +206,7 @@ pub struct Decoder<'a> {
 }
 
 impl<'a> Decoder<'a> {
-    /// Decodes with the default options. None if there is no MPEG-1 Layer III frame.
+    /// Decodes with the default options. None if there is no Layer III frame.
     pub fn new(data: &'a [u8]) -> Option<Self> {
         Self::with_options(data, Options::default())
     }
@@ -157,24 +216,28 @@ impl<'a> Decoder<'a> {
         if data.len() > 10 && &data[..3] == b"ID3" {
             at = 10 + data[6..10].iter().fold(0, |a, &b| a << 7 | (b & 127) as usize);
         }
-        // two headers in a row
+        // two headers in a row, with the same sample rate
         let h = loop {
             let h = header(data.get(at..)?);
             if let Some(h) = h
-                && (at + h.len == data.len() || data.get(at + h.len..).and_then(header).is_some())
+                && (at + h.len == data.len()
+                    || data.get(at + h.len..).and_then(header).is_some_and(|n| n.rate == h.rate))
             {
                 break h;
             }
             at += 1;
         };
         // a frame that describes the file holds no sound
-        let tag = at + if h.channels == 2 { 36 } else { 21 };
+        let lsf = h.rate >= 3;
+        let tag = at + 4 + side_info_len(lsf, h.channels);
         if matches!(data.get(tag..tag + 4), Some(b"Xing" | b"Info")) {
             at += h.len;
         }
         let channels = if o.mono { 1 } else { h.channels };
         let group = dsp::LANES * h.channels / channels;
+        // in streams, so that it holds as much audio for every version
         let batch = (o.frames.min(BATCH) * 2 * h.channels).next_multiple_of(group).clamp(group, BATCH);
+        let per_frame = if lsf { 1 } else { 2 };
         let mut short_end = 0;
         for n in BAND_SHORT[h.rate] {
             if short_end < HALF_LINES {
@@ -185,18 +248,20 @@ impl<'a> Decoder<'a> {
             batch,
             data,
             at,
-            format: Format { sample_rate: RATES[h.rate] >> o.half_rate as u32, channels },
+            format: Format { sample_rate: RATES[h.rate % 3] >> (h.rate / 3) >> o.half_rate as u32, channels },
             channels: h.channels,
             half: o.half_rate,
             short_end,
             rate: h.rate,
+            per_frame,
             tables: huff::Tables::new(),
             synth: Synth::new(),
             streams: Box::new([Stream::EMPTY; BATCH]),
             granules: [Granule::EMPTY; BATCH],
             gains: Box::new([0.0; 608]),
             lines: Box::new([[0.0; 608]; 2 * dsp::LANES]),
-            main: vec![0; 511 + batch / 2 * MAX_FRAME + huff::PAD],
+            // a mono frame is `per_frame` streams
+            main: vec![0; 511 + batch / per_frame * MAX_FRAME + huff::PAD],
             main_len: 0,
             long_pairs: std::array::from_fn(|n| BAND_LONG[h.rate][..n].iter().map(|&x| x as u16).sum::<u16>() / 2),
             pow43: (0..8207).map(|i| (i as f64).powf(4.0 / 3.0) as f32).collect(),
@@ -227,7 +292,7 @@ impl<'a> Decoder<'a> {
 
         let mut n = 0;
         while n < self.batch && self.frame(n) {
-            n += 2 * self.channels;
+            n += self.per_frame * self.channels;
         }
         if n == 0 {
             return 0;
@@ -364,24 +429,33 @@ impl<'a> Decoder<'a> {
         let d = &self.data[self.at..self.at + h.len];
         self.at += h.len;
         let side = if h.crc { 6 } else { 4 };
-        let side_len = if ch == 2 { 32 } else { 17 };
+        let lsf = self.rate >= 3;
+        let side_len = side_info_len(lsf, ch);
         let mut si = [0u8; 40];
         si[..side_len].copy_from_slice(&d[side..side + side_len]);
         let body = &d[side + side_len..];
         let mut b = Bits { d: &si, pos: 0 };
 
-        let back = b.get(9) as usize;
-        b.get(if ch == 2 { 3 } else { 5 });
+        let back = b.get(if lsf { 8 } else { 9 }) as usize;
+        // private bits
+        b.get(match (lsf, ch) {
+            (false, 2) => 3,
+            (false, _) => 5,
+            (true, 2) => 2,
+            (true, _) => 1,
+        });
         let mut scfsi = [0; 2];
-        for s in &mut scfsi[..ch] {
-            *s = b.get(4);
+        if !lsf {
+            for s in &mut scfsi[..ch] {
+                *s = b.get(4);
+            }
         }
         let lost = back > self.main_len;
         let mut pos = (self.main_len - back.min(self.main_len)) * 8;
         self.main[self.main_len..self.main_len + body.len()].copy_from_slice(body);
         self.main_len += body.len();
 
-        for i in 0..2 * ch {
+        for i in 0..self.per_frame * ch {
             let (gr, c, id) = (i / ch, i % ch, first + i);
             let len = b.get(12) as usize;
             let big = b.get(9) as usize;
@@ -389,7 +463,7 @@ impl<'a> Decoder<'a> {
             if h.ms && !h.intensity {
                 gain -= 2; // the 1/sqrt(2) of M/S stereo
             }
-            let sfc = b.get(4) as usize;
+            let sfc = b.get(if lsf { 9 } else { 4 }) as usize;
             let mut block = Block::default();
             let mut select = [0; 3];
             let mut sub_gain = [0; 3];
@@ -400,14 +474,23 @@ impl<'a> Decoder<'a> {
                 select[0] = b.get(5);
                 select[1] = b.get(5);
                 sub_gain = [0; 3].map(|_: i32| b.get(3) as i32);
-                (r0, r1) = (18, 288);
+                // the first region, in pairs of lines
+                let short = block.kind == 2;
+                r0 = match self.rate {
+                    8 if short => 36,
+                    8 => 54,
+                    3.. if !short => 27,
+                    _ => 18,
+                };
+                r1 = 288;
             } else {
                 select = select.map(|_| b.get(5));
                 let a = b.get(4) as usize + 1;
                 let n = a + b.get(3) as usize + 1;
                 (r0, r1) = (self.long_pairs[a] as usize, self.long_pairs[n.min(22)] as usize);
             }
-            let preflag = b.get(1) == 1;
+            // MPEG-2 has no preflag bit, `scalefac_compress` implies it
+            let mut preflag = !lsf && b.get(1) == 1;
             let sf_shift = b.get(1) + 1;
             let s = &mut self.streams[id];
             s.quad_table = b.get(1) as u8;
@@ -425,7 +508,28 @@ impl<'a> Decoder<'a> {
             let mut m = Bits { d: &self.main, pos };
             pos = end;
             let mut sf = [0u8; 40];
-            if !s.bad {
+            let (mut illegal, mut coarse) = (0, false);
+            if lsf {
+                // the right channel of intensity stereo codes its lengths in another way
+                let right = h.intensity && c == 1;
+                coarse = sfc & 1 == 1;
+                let (row, slen) = lsf_lengths(sfc, right);
+                preflag = row == 2;
+                if !s.bad {
+                    let kind = if block.kind != 2 { 0 } else if block.mixed { 2 } else { 1 };
+                    let counts = &LSF_NSF[row][4 * kind..4 * kind + 4];
+                    let mut k = 0;
+                    for (&n, l) in counts.iter().zip(slen) {
+                        for x in &mut sf[k..k + n as usize] {
+                            *x = m.get(l) as u8;
+                            if right && l > 0 && *x as u32 == (1 << l) - 1 {
+                                illegal |= 1 << k;
+                            }
+                            k += 1;
+                        }
+                    }
+                }
+            } else if !s.bad {
                 let (l1, l2) = (SLEN[0][sfc] as u32, SLEN[1][sfc] as u32);
                 if block.kind == 2 {
                     let n = if block.mixed { 17 } else { 18 };
@@ -460,11 +564,12 @@ impl<'a> Decoder<'a> {
             if s.bad {
                 s.regions = [0; 3];
             }
+            let (ms, intensity) = (h.ms, h.intensity);
             self.granules[id] =
-                Granule { block, ms: h.ms, intensity: h.intensity, gain, sub_gain, preflag, sf_shift, sf };
+                Granule { block, ms, intensity, gain, sub_gain, preflag, sf_shift, sf, illegal, coarse };
         }
         if ch > self.format.channels && h.ms && !h.intensity {
-            for i in [first, first + 2] {
+            for i in (first..).step_by(2).take(self.per_frame) {
                 // the side channel cancels out
                 self.streams[i + 1].skip = self.granules[i].block == self.granules[i + 1].block;
             }
@@ -475,6 +580,7 @@ impl<'a> Decoder<'a> {
     /// One gain per line, for the bands below line `end`.
     #[inline(always)]
     fn fill_gains(&mut self, id: usize, end: usize) {
+        let mixed_long = self.mixed_long();
         let g = &self.granules[id];
         let out = &mut self.gains;
         let mut at = 0;
@@ -491,7 +597,7 @@ impl<'a> Decoder<'a> {
             at = stop;
             at < end
         };
-        let long = if g.block.kind != 2 { 22 } else if g.block.mixed { 8 } else { 0 };
+        let long = if g.block.kind != 2 { 22 } else if g.block.mixed { mixed_long } else { 0 };
         let pretab = &PRETAB[g.preflag as usize];
         for i in 0..long {
             let e = g.gain - ((g.sf[i] as i32 + pretab[i] as i32) << g.sf_shift);
@@ -510,6 +616,11 @@ impl<'a> Decoder<'a> {
                 }
             }
         }
+    }
+
+    /// Long bands at the start of a mixed block.
+    fn mixed_long(&self) -> usize {
+        if self.rate < 3 { 8 } else { 6 }
     }
 
     /// Table entries of stream `id` to lines of lane `l`; returns the end of the lines that may
@@ -606,6 +717,7 @@ impl<'a> Decoder<'a> {
     /// M/S and intensity stereo on lanes `l` and `l + 1`. Returns the new end of nonzero lines.
     fn stereo(&mut self, id: usize, l: usize, nonzero: usize) -> usize {
         let g = self.granules[id + 1];
+        let (lsf, mixed_long) = (self.rate >= 3, self.mixed_long());
         let (a, b) = self.lines.split_at_mut(l + 1);
         let (a, b) = (&mut a[l], &mut b[0]);
         if !g.intensity {
@@ -621,13 +733,14 @@ impl<'a> Decoder<'a> {
         }
         // from the top band down, intensity until the right channel has something
         let mut end = 576;
-        let mut one = |n: usize, found: &mut bool, sf: u8| {
+        let mut one = |n: usize, found: &mut bool, k: usize| {
             let (a, b) = (&mut a[end - n..end], &mut b[end - n..end]);
             end -= n;
             *found = *found || b.iter().any(|&x| x != 0.0);
-            if !*found && sf < 7 {
-                let t = (sf as f64 * std::f64::consts::PI / 12.0).tan();
-                let (l, r) = if sf == 6 { (1.0, 0.0) } else { ((t / (1.0 + t)) as f32, (1.0 / (1.0 + t)) as f32) };
+            let sf = g.sf[k];
+            let position = if lsf { sf < 32 && g.illegal >> k & 1 == 0 } else { sf < 7 };
+            if !*found && position {
+                let (l, r) = if lsf { lsf_ratios(sf, g.coarse) } else { ratios(sf) };
                 for (x, y) in a.iter_mut().zip(b) {
                     (*x, *y) = (*x * l, *x * r);
                 }
@@ -641,19 +754,19 @@ impl<'a> Decoder<'a> {
         let mut found = [false; 3];
         let (long, short) = match (g.block.kind, g.block.mixed) {
             (2, false) => (0, 0),
-            (2, true) => (8, 3),
+            (2, true) => (mixed_long, 3),
             _ => (22, 13),
         };
         // the last band has no scale factor and uses the one before
         for i in (short..13).rev() {
             for w in (0..3).rev() {
                 let k = long + (i.min(11) - short) * 3 + w;
-                one(BAND_SHORT[self.rate][i] as usize, &mut found[w], g.sf[k]);
+                one(BAND_SHORT[self.rate][i] as usize, &mut found[w], k);
             }
         }
         let mut found = found.contains(&true);
         for i in (0..long).rev() {
-            one(BAND_LONG[self.rate][i] as usize, &mut found, g.sf[i.min(20)]);
+            one(BAND_LONG[self.rate][i] as usize, &mut found, i.min(20));
         }
         nonzero
     }
@@ -662,7 +775,12 @@ impl<'a> Decoder<'a> {
     fn reorder(&mut self, id: usize, l: usize) {
         let mixed = self.granules[id].block.mixed;
         let x = &mut self.lines[l];
-        let (mut at, first) = if mixed { (36, 3) } else { (0, 0) };
+        // the long bands of a mixed block cover 36 lines, 72 at 8 kHz
+        let (mut at, first) = match mixed {
+            true if self.rate == 8 => (72, 3),
+            true => (36, 3),
+            false => (0, 0),
+        };
         for &n in &BAND_SHORT[self.rate][first..] {
             let n = n as usize;
             let mut t = [0f32; 3 * 192];

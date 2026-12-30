@@ -1,6 +1,6 @@
 # mp3lab decoder
 
-An MPEG-1 Layer III decoder in Rust, built for throughput on one core. No dependencies.
+An MPEG-1, 2 and 2.5 Layer III (MP3) decoder in Rust, built for throughput on one core. No dependencies.
 
 - Huffman codes of 4 granule/channel streams are decoded in one loop, 8 frames at a time by default.
 - In the transforms each SIMD lane is one granule of one channel, so data is transposed once on
@@ -14,7 +14,7 @@ x86-64 with AVX2, FMA and BMI2 only (`.cargo/config.toml` sets `x86-64-v3`, so b
 
 `Decoder::with_options` sets:
 
-- `frames`, the number of frames per batch: 2 stereo frames for low latency (5 to 6% slower than
+- `frames`, the number of MPEG-1 frames per batch (twice as many for MPEG-2 and 2.5): 2 stereo frames for low latency (5 to 6% slower than
   the default of 8), up to 16 for bulk decoding (1 to 2% faster). The samples are the same.
 - `mono`, to mix stereo to (left + right) / 2. The side channel of M/S frames is not decoded.
 - `half_rate`, to decode only the lower half of the spectrum: 22.05 kHz from a 44.1 kHz file.
@@ -27,7 +27,10 @@ x86-64 with AVX2, FMA and BMI2 only (`.cargo/config.toml` sets `x86-64-v3`, so b
 `scripts/race.py file.mp3...`, from the repository's root, builds FFmpeg, minimp3, dr_mp3,
 mpg123, rusty_mp3, nanomp3 and Symphonia, and compares their speed with this decoder's.
 
-Not supported: MPEG-2 and 2.5 (sample rates below 32 kHz), free format, removing the encoder
+`scripts/check.py file...` compares the samples with those of FFmpeg's `mp3float`, on files it
+encodes from the given audio at all nine sample rates.
+
+Not supported: free format, removing the encoder
 delay, format changes inside a file. Damaged granules are silent, without concealment.
 
 `src/tables.rs` is made by `scripts/gen_tables.py` from FFmpeg's copies of the standard's tables.

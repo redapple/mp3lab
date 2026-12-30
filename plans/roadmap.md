@@ -10,12 +10,20 @@ Xeon, two-minute synthetic 44.1 kHz stereo track, from `scripts/race.py`.
 | FFmpeg with the Huffman patch | 2,583 | 2,145 | 2,162 |
 | Fastest other decoder | 2,021 | 1,520 | 1,514 |
 
+On an i7-1370P, one performance core, two songs of real music (30 December 2026):
+
+| | 128k | V0 | 320k |
+|---|--:|--:|--:|
+| `mp3lab` | 5,795 / 5,852 | 5,051 / 5,285 | 4,987 / 5,124 |
+| FFmpeg with the Huffman patch | 3,231 / 3,220 | 2,646 / 2,729 | 2,485 / 2,509 |
+| FFmpeg | 2,364 / 2,333 | 1,896 / 1,909 | 1,825 / 1,788 |
+
 ## Next, in order
 
 1. **Real music on real machines.** Every number above comes from one synthetic track on one CPU.
    Run `scripts/race.py --core 0` on the i7-1370P and the Ryzen 7 7730U with a 128k, a V0 and a
-   320k track. This can change the rest of the list.
-2. **MPEG-2 and 2.5:** see [mpeg2.md](mpeg2.md).
+   320k track. This can change the rest of the list. Done on the i7 (above), the Ryzen is left.
+2. **MPEG-2 and 2.5:** done but for the half-rate option, see [mpeg2.md](mpeg2.md).
 3. **Resampling to 16 kHz**, for Whisper and similar models: from 22.05 or 24 kHz, after the
    half-rate decode. Compare the whole path with `ffmpeg -ac 1 -ar 16000`, for speed and for
    the model's transcripts.

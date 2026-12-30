@@ -24,7 +24,7 @@ fn main() {
     let data = std::fs::read(&a[2]).expect("cannot read the file");
     let mut bufs = [vec![0f32; MAX_SAMPLES], vec![0f32; MAX_SAMPLES]];
     let Some(d) = Decoder::with_options(&data, options) else {
-        eprintln!("no MPEG-1 Layer III frame in {}", a[2]);
+        eprintln!("no Layer III frame in {}", a[2]);
         std::process::exit(1);
     };
     let f = d.format();
