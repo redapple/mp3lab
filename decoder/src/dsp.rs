@@ -1,78 +1,12 @@
-//! Everything after dequantisation. Each SIMD lane is one granule of one channel:
-//! 4 consecutive granules of 2 channels, or 8 of a mono file. Data is transposed once on the way
+//! Everything after dequantisation. Each SIMD lane is one granule of one channel. The vectors have
+//! 8 lanes (`simd_avx2.rs`), or 4 with the `sse2` feature (`simd_sse2.rs`): 4 or 2 consecutive
+//! granules of 2 channels, or 8 or 4 of a mono file. Data is transposed once on the way
 //! in and once on the way out; antialiasing, IMDCT, DCT-32 and window are plain vertical code.
 //! What a granule needs from the one before is a lane shift, with a carry from the last group.
 
-use std::arch::x86_64::*;
+pub use crate::simd::{LANES, V};
+use crate::simd::*;
 use std::f64::consts::PI;
-
-pub type V = __m256;
-pub const LANES: usize = 8;
-
-#[inline(always)]
-fn add(a: V, b: V) -> V { unsafe { _mm256_add_ps(a, b) } }
-#[inline(always)]
-fn sub(a: V, b: V) -> V { unsafe { _mm256_sub_ps(a, b) } }
-#[inline(always)]
-fn mul(a: V, b: V) -> V { unsafe { _mm256_mul_ps(a, b) } }
-/// a * b + c
-#[inline(always)]
-fn fma(a: V, b: V, c: V) -> V { unsafe { _mm256_fmadd_ps(a, b, c) } }
-/// c - a * b
-#[inline(always)]
-fn fnma(a: V, b: V, c: V) -> V { unsafe { _mm256_fnmadd_ps(a, b, c) } }
-#[inline(always)]
-fn set(x: f32) -> V { unsafe { _mm256_set1_ps(x) } }
-#[inline(always)]
-fn zero() -> V { unsafe { _mm256_setzero_ps() } }
-#[inline(always)]
-fn neg(a: V) -> V { unsafe { _mm256_xor_ps(a, _mm256_set1_ps(-0.0)) } }
-fn lanes(f: impl Fn(usize) -> f32) -> V {
-    let a: [f32; 8] = std::array::from_fn(f);
-    unsafe { _mm256_loadu_ps(a.as_ptr()) }
-}
-
-/// Moves every lane to the next granule; the first ones come from the last group.
-#[inline(always)]
-fn shift<const CH: usize>(cur: V, prev: V) -> V {
-    unsafe {
-        let t = _mm256_castps_si256(_mm256_permute2f128_ps(prev, cur, 0x21));
-        let c = _mm256_castps_si256(cur);
-        _mm256_castsi256_ps(if CH == 2 { _mm256_alignr_epi8(c, t, 8) } else { _mm256_alignr_epi8(c, t, 12) })
-    }
-}
-
-#[inline(always)]
-fn transpose(r: [V; 8]) -> [V; 8] {
-    unsafe {
-        let a0 = _mm256_unpacklo_ps(r[0], r[1]);
-        let a1 = _mm256_unpackhi_ps(r[0], r[1]);
-        let a2 = _mm256_unpacklo_ps(r[2], r[3]);
-        let a3 = _mm256_unpackhi_ps(r[2], r[3]);
-        let a4 = _mm256_unpacklo_ps(r[4], r[5]);
-        let a5 = _mm256_unpackhi_ps(r[4], r[5]);
-        let a6 = _mm256_unpacklo_ps(r[6], r[7]);
-        let a7 = _mm256_unpackhi_ps(r[6], r[7]);
-        let b0 = _mm256_shuffle_ps(a0, a2, 0x44);
-        let b1 = _mm256_shuffle_ps(a0, a2, 0xee);
-        let b2 = _mm256_shuffle_ps(a1, a3, 0x44);
-        let b3 = _mm256_shuffle_ps(a1, a3, 0xee);
-        let b4 = _mm256_shuffle_ps(a4, a6, 0x44);
-        let b5 = _mm256_shuffle_ps(a4, a6, 0xee);
-        let b6 = _mm256_shuffle_ps(a5, a7, 0x44);
-        let b7 = _mm256_shuffle_ps(a5, a7, 0xee);
-        [
-            _mm256_permute2f128_ps(b0, b4, 0x20),
-            _mm256_permute2f128_ps(b1, b5, 0x20),
-            _mm256_permute2f128_ps(b2, b6, 0x20),
-            _mm256_permute2f128_ps(b3, b7, 0x20),
-            _mm256_permute2f128_ps(b0, b4, 0x31),
-            _mm256_permute2f128_ps(b1, b5, 0x31),
-            _mm256_permute2f128_ps(b2, b6, 0x31),
-            _mm256_permute2f128_ps(b3, b7, 0x31),
-        ]
-    }
-}
 
 /// Transform type of one granule.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
@@ -222,7 +156,7 @@ pub struct Synth {
     ovl2: [[V; 18]; 32],
 }
 
-/// Lines of up to 8 more granules, to be added to the first ones.
+/// Lines of up to `LANES` more granules, to be added to the first ones.
 pub type Second = ([*const f32; LANES], [Block; LANES]);
 
 impl Synth {
@@ -277,7 +211,7 @@ impl Synth {
         std::hint::black_box(&page);
     }
 
-    /// Lines in, samples out, for 8 granules. `CH` is 1 or 2: with 2, even lanes are the left
+    /// Lines in, samples out, for `LANES` granules. `CH` is 1 or 2: with 2, even lanes are the left
     /// channel. No line at `nonzero` or above may be other than 0. `second` allows a granule to
     /// be the sum of two with different transforms.
     ///
@@ -320,10 +254,10 @@ impl Synth {
         self.window::<CH, HALF>();
         let n = if HALF { 288 } else { 576 };
         unsafe {
-            for i in (0..n).step_by(8) {
-                let r = transpose(*self.out[i..].as_ptr().cast::<[V; 8]>());
+            for i in (0..n).step_by(LANES) {
+                let r = transpose(*self.out[i..].as_ptr().cast::<[V; LANES]>());
                 for l in 0..LANES {
-                    _mm256_storeu_ps(pcm[l].add(i), r[l]);
+                    store(pcm[l].add(i), r[l]);
                 }
             }
         }
@@ -336,9 +270,9 @@ impl Synth {
             self.set_blocks(blocks);
         }
         unsafe {
-            for i in (0..sb * 18).step_by(8) {
-                let r = transpose(xr.map(|p| _mm256_loadu_ps(p.add(i))));
-                self.x[i..i + 8].copy_from_slice(&r);
+            for i in (0..sb * 18).step_by(LANES) {
+                let r = transpose(xr.map(|p| load(p.add(i))));
+                self.x[i..i + LANES].copy_from_slice(&r);
             }
         }
         self.antialias(sb);
@@ -420,11 +354,11 @@ impl Synth {
                     }
                 }
             }
-            let blend = |long: V, short: V| unsafe { _mm256_blendv_ps(long, short, self.short[part]) };
+            let pick = |long: V, short: V| blend(long, short, self.short[part]);
             for n in 0..9 {
                 for (t, wa, wb) in [(8 - n, w[8 - n], w[26 - n]), (9 + n, w[9 + n], w[27 + n])] {
-                    let new = blend(mul(lo[n], wb), y[18 + t]);
-                    let v = add(blend(mul(hi[n], wa), y[t]), shift::<CH>(new, ovl[t]));
+                    let new = pick(mul(lo[n], wb), y[18 + t]);
+                    let v = add(pick(mul(hi[n], wa), y[t]), shift::<CH>(new, ovl[t]));
                     ovl[t] = new;
                     out[t] = if b & t & 1 == 1 { neg(v) } else { v };
                 }
@@ -581,29 +515,29 @@ mod tests {
         let (mut err, mut peak) = (0f64, 0f64);
         for round in 0..40 {
             let nonzero = [576, 300, 0, 90, 576, 18, 400][round % 7];
-            let mut xr = vec![[0f32; 576]; 16];
+            let mut xr = vec![[0f32; 576]; 2 * LANES];
             for x in &mut xr { for v in &mut x[..nonzero] { *v = rng(&mut seed) as f32; } }
-            let blocks: [Block; 16] = std::array::from_fn(|_| {
+            let blocks: [Block; 2 * LANES] = std::array::from_fn(|_| {
                 let r = ((rng(&mut seed) + 1.0) * 100.0) as u32;
                 if round % 3 == 0 { Block::default() } else {
                     let kind = (r % 4) as u8;
                     Block { kind, mixed: kind != 0 && r / 4 % 2 == 1 }
                 }
             });
-            let mut pcm = vec![[0f32; 576]; 8];
+            let mut pcm = vec![[0f32; 576]; LANES];
             let p: Vec<*mut f32> = pcm.iter_mut().map(|p| p.as_mut_ptr()).collect();
             unsafe {
                 let x = |first: usize| std::array::from_fn(|i| xr[first + i].as_ptr());
                 let b = |first: usize| std::array::from_fn(|i| blocks[first + i]);
-                let second = (two && round % 4 != 1).then(|| (x(8), b(8)));
+                let second = (two && round % 4 != 1).then(|| (x(LANES), b(LANES)));
                 s.run::<CH, HALF>(x(0), b(0), second, nonzero, p.try_into().unwrap());
             }
-            for l in 0..8 {
+            for l in 0..LANES {
                 let mut want = naive[l % CH].run(&xr[l], blocks[l], HALF);
                 if two {
                     let silence = [0f32; 576];
-                    let x = if round % 4 != 1 { &xr[8 + l] } else { &silence };
-                    let more = naive[CH + l % CH].run(x, blocks[8 + l], HALF);
+                    let x = if round % 4 != 1 { &xr[LANES + l] } else { &silence };
+                    let more = naive[CH + l % CH].run(x, blocks[LANES + l], HALF);
                     want.iter_mut().zip(more).for_each(|(a, b)| *a += b);
                 }
                 for (a, b) in want.iter().zip(&pcm[l]) {

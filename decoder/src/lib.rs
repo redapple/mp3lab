@@ -9,9 +9,11 @@
 ))]
 compile_error!("build with -C target-cpu=x86-64-v3 or better, or with the sse2 feature");
 
-#[cfg_attr(feature = "sse2", path = "dsp_sse2.rs")]
 pub mod dsp;
 pub mod huff;
+#[cfg_attr(not(feature = "sse2"), path = "simd_avx2.rs")]
+#[cfg_attr(feature = "sse2", path = "simd_sse2.rs")]
+mod simd;
 mod tables;
 
 use dsp::{Block, Synth};
