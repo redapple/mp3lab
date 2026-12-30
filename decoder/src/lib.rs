@@ -677,15 +677,20 @@ impl<'a> Decoder<'a> {
         let g = &self.granules[id];
         let out = &mut self.gains;
         let mut at = 0;
-        // Bands are written 8 lines at a time; the next one overwrites the excess.
+        // Bands are written 32 lines at a time and the next one overwrites the excess. Most are
+        // narrower, so the loop's end is then easy to predict. Bands end at line 576 at the latest,
+        // which leaves the 32 lines of `gains` beyond it for the excess.
         let mut band = |n: u8, exp: i32| {
-            let v = [self.gain[exp as usize & 511]; 8];
+            let v = [self.gain[exp as usize & 511]; 32];
             let stop = at + n as usize;
             let mut i = at;
-            while i < stop.min(end) {
-                let o: &mut [f32; 8] = (&mut out[i..i + 8]).try_into().unwrap();
+            loop {
+                let o: &mut [f32; 32] = (&mut out[i..i + 32]).try_into().unwrap();
                 *o = v;
-                i += 8;
+                i += 32;
+                if i >= stop.min(end) {
+                    break;
+                }
             }
             at = stop;
             at < end
