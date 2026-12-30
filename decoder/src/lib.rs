@@ -18,7 +18,6 @@ mod tables;
 
 use dsp::{Block, Synth};
 use huff::{BATCH, Stream};
-#[cfg(not(feature = "sse2"))]
 use std::arch::x86_64::*;
 use tables::*;
 
@@ -249,6 +248,10 @@ pub struct Decoder<'a> {
     main_len: usize,
     long_pairs: [u16; 23], // where long bands start
     pow43: Vec<f32>,
+    /// By the 10 upper bits of a pair's table entry (two values below 16 and their signs), the
+    /// two lines before the gain.
+    #[cfg(feature = "sse2")]
+    pair43: Box<[[f32; 2]; 1024]>,
     gain: Vec<f32>, // 2^((i - 400) / 4)
 }
 
@@ -328,6 +331,11 @@ impl<'a> Decoder<'a> {
             main_len: 0,
             long_pairs: std::array::from_fn(|n| BAND_LONG[h.rate][..n].iter().map(|&x| x as u16).sum::<u16>() / 2),
             pow43: (0..8207).map(|i| (i as f64).powf(4.0 / 3.0) as f32).collect(),
+            #[cfg(feature = "sse2")]
+            pair43: Box::new(std::array::from_fn(|i| {
+                let line = |v: usize, sign: usize| (v as f64).powf(4.0 / 3.0) as f32 * if sign == 1 { -1.0 } else { 1.0 };
+                [line(i & 15, i >> 8 & 1), line(i >> 4 & 15, i >> 9)]
+            })),
             gain: (0..512).map(|i| 2f64.powf((i - 400) as f64 / 4.0) as f32).collect(),
         })
     }
@@ -810,53 +818,72 @@ impl<'a> Decoder<'a> {
         self.fill_gains(id, 2 * s.nb_pairs as usize + 4 * s.nb_quads as usize);
         let s = &self.streams[id];
         let dst = &mut self.lines[l];
-        let g = &self.gains;
-        let signed = |v: f32, sign: u32| f32::from_bits(v.to_bits() ^ sign << 31);
-        let mut end = 0;
-        for r in 0..3 {
-            let start = end;
-            end += s.regions[r] as usize;
-            if s.table[r] == 0 {
-                dst[2 * start..2 * end].fill(0.0);
-                continue;
-            }
-            let lin = s.linbits[r] as u32;
-            for i in start..end {
-                let v = s.pairs[i] as u32;
-                let (mut x, mut y) = (v >> 6 & 15, v >> 10 & 15);
-                let (sx, sy);
-                if lin > 0 {
+        let g = self.gains.as_ptr();
+        let o = dst.as_mut_ptr();
+        // SAFETY: up to 1 pair past the end of a region is read and written, and `pairs`,
+        // `gains` and `lines` have room for it. A table entry shifted by 6 indexes `pair43`.
+        unsafe {
+            let mut end = 0;
+            for r in 0..3 {
+                let start = end;
+                end += s.regions[r] as usize;
+                if s.table[r] == 0 {
+                    dst[2 * start..2 * end].fill(0.0);
+                    continue;
+                }
+                let lin = s.linbits[r] as u32;
+                if lin == 0 {
+                    // both values and their signs from one entry, 2 pairs at a time
+                    let pair = |i: usize| {
+                        let v = *s.pairs.as_ptr().add(i) as usize >> 6;
+                        _mm_castsi128_ps(_mm_loadl_epi64(self.pair43.as_ptr().add(v).cast()))
+                    };
+                    let mut i = start;
+                    while i < end {
+                        let v = _mm_movelh_ps(pair(i), pair(i + 1));
+                        _mm_storeu_ps(o.add(2 * i), _mm_mul_ps(v, _mm_loadu_ps(g.add(2 * i))));
+                        i += 2;
+                    }
+                    continue;
+                }
+                // SSE2 has no shifts by a different amount in each lane
+                for i in start..end {
+                    let v = s.pairs[i] as u32;
+                    let (mut x, mut y) = (v >> 6 & 15, v >> 10 & 15);
                     // from the last bit: sign of y, its linbits, sign of x, its linbits
-                    let mut t = s.tails[i] as u32;
+                    let mut t = s.tails[i];
                     let (nx, ny) = (x.min(1), y.min(1));
-                    sy = t & ny;
+                    let sy = t & ny;
                     t >>= ny;
                     if y == 15 {
                         y += t & ((1 << lin) - 1);
                         t >>= lin;
                     }
-                    sx = t & nx;
+                    let sx = t & nx;
                     t >>= nx;
                     if x == 15 {
                         x += t & ((1 << lin) - 1);
                     }
-                } else {
-                    (sx, sy) = (v >> 14 & 1, v >> 15 & 1);
+                    let signed = |v: f32, sign: u32| f32::from_bits(v.to_bits() ^ sign << 31);
+                    dst[2 * i] = signed(self.pow43[x as usize], sx) * *g.add(2 * i);
+                    dst[2 * i + 1] = signed(self.pow43[y as usize], sy) * *g.add(2 * i + 1);
                 }
-                dst[2 * i] = signed(self.pow43[x as usize], sx) * g[2 * i];
-                dst[2 * i + 1] = signed(self.pow43[y as usize], sy) * g[2 * i + 1];
             }
-        }
-        let mut at = 2 * end;
-        for q in 0..s.nb_quads as usize {
-            let v = s.quads[q] as u32;
-            for j in 0..4 {
-                dst[at] = if v >> (6 + j) & 1 != 0 { signed(g[at], v >> (10 + j) & 1) } else { 0.0 };
-                at += 1;
+            // a quad: which of the 4 lines are not 0 in bits 6 to 9, their signs in 10 to 13
+            let mag = _mm_setr_epi32(1 << 6, 1 << 7, 1 << 8, 1 << 9);
+            let sgn = _mm_setr_epi32(1 << 10, 1 << 11, 1 << 12, 1 << 13);
+            let mut at = 2 * end;
+            for q in 0..s.nb_quads as usize {
+                let v = _mm_set1_epi32(s.quads[q] as i32);
+                let is = |bit| _mm_cmpeq_epi32(_mm_and_si128(v, bit), bit);
+                let negative = _mm_and_si128(is(sgn), _mm_set1_epi32(i32::MIN));
+                let f = _mm_xor_ps(_mm_loadu_ps(g.add(at)), _mm_castsi128_ps(negative));
+                _mm_storeu_ps(o.add(at), _mm_and_ps(f, _mm_castsi128_ps(is(mag))));
+                at += 4;
             }
+            dst[at..].fill(0.0);
+            at.min(576)
         }
-        dst[at..].fill(0.0);
-        at.min(576)
     }
 
     /// M/S and intensity stereo on lanes `l` and `l + 1`. Returns the new end of nonzero lines.

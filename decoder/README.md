@@ -12,8 +12,8 @@ x86-64. The default build needs AVX2, FMA and BMI2 (`.cargo/config.toml` sets `x
     target/release/mp3lab bench file.mp3
     target/release/mp3lab dump file.mp3 out.f32    # interleaved 32-bit float
 
-For CPUs without AVX2, the `sse2` feature runs the transforms on 4 lanes and dequantises without
-SIMD. On an i7-1370P it keeps 55 to 80% of the speed, and its output is within 1.1e-6 of the
+For CPUs without AVX2, the `sse2` feature runs dequantisation and the transforms 4 lines or lanes at a
+time. On an i7-1370P it keeps 60 to 85% of the speed, and its output is within 1.1e-6 of the
 default build's. The CPU is not detected at runtime, so this is a separate build:
 
     RUSTFLAGS="-C target-cpu=x86-64" cargo build --release --features sse2

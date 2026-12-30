@@ -14,4 +14,4 @@ debug = 1
 doctest = false
 
 [features]
-sse2 = [] # 4-wide transforms, scalar dequantisation
+sse2 = [] # SSE2 only: 4-wide transforms and dequantisation

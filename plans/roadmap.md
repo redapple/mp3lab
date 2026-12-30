@@ -23,7 +23,7 @@ are built without SIMD.
 
 | | 128k | V0 | 320k |
 |---|--:|--:|--:|
-| `mp3lab`, SSE2 transforms | 3,620 | 3,109 | 3,030 |
+| `mp3lab`, SSE2 | 4,444 | 3,696 | 3,492 |
 | `mp3lab`, one granule at a time, no SIMD (not kept) | 1,743 | 1,517 | 1,505 |
 | FFmpeg with the Huffman patch | 1,886 | 1,580 | 1,514 |
 | mpg123 with its patch | 1,715 | 1,347 | 1,259 |
@@ -44,7 +44,6 @@ are built without SIMD.
 - **AVX-512:** 16 lanes, so 4 stereo frames at a time. Guess: 25 to 40% faster, on servers only.
 - **ARM (NEON):** 4 lanes hold one stereo frame, the layout of `simd_sse2.rs`, and it needs only a `simd_neon.rs` for the transforms. Needed for the Android app.
 - **Runtime CPU detection**, instead of building for `x86-64-v3` or with `sse2`.
-- **SSE2 dequantisation:** still scalar, and a quarter of the time in the `sse2` build.
 - **Finish or drop the FFmpeg port** of the interleaved Huffman loop. The experiment gave 1.18× at
   128k and 1.33× at 320k over the first patch, but stopped without output on the V0 file, and it
   is not in the repository.
