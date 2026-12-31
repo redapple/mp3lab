@@ -113,6 +113,23 @@ fn header(d: &[u8]) -> Option<Header> {
     })
 }
 
+/// The start of a file, up to the end of the frame that reaches `seconds`.
+pub fn first_seconds(data: &[u8], seconds: u32) -> Option<&[u8]> {
+    let d = Decoder::new(data)?;
+    let mut left = (d.format.sample_rate as u64 * seconds as u64).div_ceil(576 * d.per_frame as u64);
+    let mut at = d.at;
+    while left > 0 && at < data.len() {
+        match header(&data[at..]) {
+            Some(h) => {
+                at += h.len;
+                left -= 1;
+            }
+            None => at += 1,
+        }
+    }
+    Some(&data[..at.min(data.len())])
+}
+
 fn side_info_len(lsf: bool, channels: usize) -> usize {
     match (lsf, channels) {
         (false, 2) => 32,

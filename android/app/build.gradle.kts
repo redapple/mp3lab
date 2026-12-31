@@ -9,8 +9,8 @@ android {
         applicationId = "net.mp3lab.bench"
         minSdk = 29
         targetSdk = 34
-        versionCode = 2
-        versionName = "0.2"
+        versionCode = 3
+        versionName = "0.3"
     }
     // the native programs must be extracted to disk to be executed
     packaging { jniLibs { useLegacyPackaging = true } }

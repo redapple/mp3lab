@@ -1,5 +1,6 @@
 //! mp3lab bench file.mp3 [reps] [frames]    best time to decode a file held in memory, one thread
 //! mp3lab dump  file.mp3 out.f32 [frames]   interleaved 32-bit float samples
+//! mp3lab cut   file.mp3 out.mp3 seconds    only the start of the file, without re-encoding
 //! mp3lab compare file.mp3 ref.f32 [frames] largest difference with samples in the format of dump
 //!
 //! `frames` is the number of frames per batch, 8 by default. `--mono` mixes stereo to mono and
@@ -30,8 +31,15 @@ fn main() {
         }
     }
     if a.len() < 3 {
-        eprintln!("usage: mp3lab bench file.mp3 [reps] [frames] | mp3lab dump file.mp3 out.f32 [frames] | mp3lab compare file.mp3 ref.f32 [frames]; options: --mono --half --min-rate=HZ --no-gapless");
+        eprintln!("usage: mp3lab bench file.mp3 [reps] [frames] | mp3lab dump file.mp3 out.f32 [frames] | mp3lab cut file.mp3 out.mp3 seconds | mp3lab compare file.mp3 ref.f32 [frames]; options: --mono --half --min-rate=HZ --no-gapless");
         std::process::exit(2);
+    }
+    if a[1] == "cut" {
+        let data = std::fs::read(&a[2]).expect("cannot read the file");
+        let seconds = a.get(4).and_then(|s| s.parse().ok()).expect("seconds: a number");
+        let start = mp3lab::first_seconds(&data, seconds).expect("no Layer III frame");
+        std::fs::write(&a[3], start).expect("cannot write the file");
+        return;
     }
     let frames = a.get(4).map_or(8, |f| f.parse().expect("frames: a number"));
     let options = Options { frames, mono, min_rate, gapless };

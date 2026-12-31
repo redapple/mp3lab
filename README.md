@@ -52,6 +52,6 @@ a few percent. It is a prototype, not meant for upstream as is.
 
 The `android` workflow publishes an APK as a pre-release. Choose one or more MP3 files; on each
 core cluster it times FFmpeg (stock, and patched with 11-bit and 10-bit tables) and the Rust
-decoder of `decoder/`, whose samples it also compares with stock FFmpeg's.
+decoder of `decoder/`, whose samples it also compares with stock FFmpeg's. Only the first 3 minutes of a file count.
 
 The patches modify FFmpeg and are under FFmpeg's LGPL 2.1 or later.
