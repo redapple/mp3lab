@@ -846,8 +846,9 @@ impl<'a> Decoder<'a> {
         let dst = &mut self.lines[l];
         let g = self.gains.as_ptr();
         let o = dst.as_mut_ptr();
-        // SAFETY: up to 1 pair past the end of a region is read and written, and `pairs`,
-        // `gains` and `lines` have room for it. A table entry shifted by 6 indexes `pair43`.
+        // SAFETY: up to 3 pairs past the end of a region are read and written, and `pairs`, `tails`,
+        // `gains` and `lines` have room for them. A table entry shifted by 6 indexes `pair43`, and
+        // no value is above 15 + 8191, the last of `pow43`.
         unsafe {
             let mut end = 0;
             for r in 0..3 {
@@ -871,7 +872,16 @@ impl<'a> Decoder<'a> {
                     }
                     continue;
                 }
+                #[cfg(target_arch = "aarch64")]
+                for i in (start..end).step_by(4) {
+                    let v = simd::four_pairs(s.pairs.as_ptr().add(i), s.tails.as_ptr().add(i), lin, self.pow43.as_ptr());
+                    for (k, v) in v.into_iter().enumerate() {
+                        let at = 2 * i + 4 * k;
+                        simd::store(o.add(at), simd::mul(v, simd::load(g.add(at))));
+                    }
+                }
                 // one by one: SSE2 has no shifts by a different amount in each lane
+                #[cfg(not(target_arch = "aarch64"))]
                 for i in start..end {
                     let v = s.pairs[i] as u32;
                     let (mut x, mut y) = (v >> 6 & 15, v >> 10 & 15);
@@ -913,9 +923,14 @@ impl<'a> Decoder<'a> {
         if !g.intensity {
             if g.ms {
                 // the lines after `nonzero` are 0 in both
-                for (x, y) in a.as_chunks_mut::<8>().0.iter_mut().zip(b.as_chunks_mut::<8>().0).take(nonzero.div_ceil(8)) {
-                    for i in 0..8 {
-                        (x[i], y[i]) = (x[i] + y[i], x[i] - y[i]);
+                const N: usize = simd::LANES;
+                let (a, b) = (a.as_chunks_mut::<N>().0, b.as_chunks_mut::<N>().0);
+                for (x, y) in a.iter_mut().zip(b).take(nonzero.div_ceil(N)) {
+                    // SAFETY: both have `LANES` floats
+                    unsafe {
+                        let (m, s) = (simd::load(x.as_ptr()), simd::load(y.as_ptr()));
+                        simd::store(x.as_mut_ptr(), simd::add(m, s));
+                        simd::store(y.as_mut_ptr(), simd::sub(m, s));
                     }
                 }
             }
@@ -971,15 +986,14 @@ impl<'a> Decoder<'a> {
             true => (36, 3),
             false => (0, 0),
         };
+        let old = *x;
         for &n in &BAND_SHORT[self.rate][first..] {
             let n = n as usize;
-            let mut t = [0f32; 3 * 192];
-            for i in 0..n {
-                for w in 0..3 {
-                    t[3 * i + w] = x[at + w * n + i];
-                }
+            let (a, bc) = old[at..at + 3 * n].split_at(n);
+            let (b, c) = bc.split_at(n);
+            for (((o, a), b), c) in x[at..at + 3 * n].as_chunks_mut::<3>().0.iter_mut().zip(a).zip(b).zip(c) {
+                *o = [*a, *b, *c];
             }
-            x[at..at + 3 * n].copy_from_slice(&t[..3 * n]);
             at += 3 * n;
         }
     }

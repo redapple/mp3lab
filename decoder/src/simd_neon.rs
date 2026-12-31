@@ -79,3 +79,42 @@ pub fn quad(entry: u16, gains: V) -> V {
         vreinterpretq_f32_u32(vandq_u32(veorq_u32(vreinterpretq_u32_f32(gains), sign), mag))
     }
 }
+
+/// 8 lines from 4 pairs of a table with linbits, without their gains. From its last bit, a tail
+/// holds the sign of y, its linbits, the sign of x and its linbits, each only if there is one.
+///
+/// # Safety
+/// 4 entries must be readable at `pairs` and `tails`, and 15 + 2^`linbits` floats at `pow43`.
+#[inline(always)]
+pub unsafe fn four_pairs(pairs: *const u16, tails: *const u32, linbits: u32, pow43: *const f32) -> [V; 2] {
+    unsafe {
+        let (one, m15) = (vdupq_n_u32(1), vdupq_n_u32(15));
+        let mask = vdupq_n_u32((1 << linbits) - 1);
+        let right = |v, by| vshlq_u32(v, vnegq_s32(vreinterpretq_s32_u32(by)));
+        let v = vmovl_u16(vld1_u16(pairs));
+        let t = vld1q_u32(tails);
+        let x = vandq_u32(vshrq_n_u32::<6>(v), m15);
+        let y = vandq_u32(vshrq_n_u32::<10>(v), m15);
+        let (nx, ny) = (vminq_u32(x, one), vminq_u32(y, one));
+        let (bx, by) = (vceqq_u32(x, m15), vceqq_u32(y, m15));
+        let sy = vandq_u32(t, ny);
+        let t = right(t, ny);
+        let y = vaddq_u32(y, vandq_u32(vandq_u32(t, mask), by));
+        let t = right(t, vandq_u32(by, vdupq_n_u32(linbits)));
+        let sx = vandq_u32(t, nx);
+        let t = right(t, nx);
+        let x = vaddq_u32(x, vandq_u32(vandq_u32(t, mask), bx));
+        // in the order of the lines
+        let signs = [vzip1q_u32(sx, sy), vzip2q_u32(sx, sy)];
+        let at = [vzip1q_u32(x, y), vzip2q_u32(x, y)];
+        std::array::from_fn(|i| {
+            let d = vreinterpretq_u64_u32(at[i]);
+            let (a, b) = (vgetq_lane_u64::<0>(d), vgetq_lane_u64::<1>(d));
+            let f = vld1q_lane_f32::<0>(pow43.add(a as u32 as usize), vdupq_n_f32(0.0));
+            let f = vld1q_lane_f32::<1>(pow43.add((a >> 32) as usize), f);
+            let f = vld1q_lane_f32::<2>(pow43.add(b as u32 as usize), f);
+            let f = vld1q_lane_f32::<3>(pow43.add((b >> 32) as usize), f);
+            vreinterpretq_f32_u32(veorq_u32(vreinterpretq_u32_f32(f), vshlq_n_u32::<31>(signs[i])))
+        })
+    }
+}
