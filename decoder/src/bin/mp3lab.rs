@@ -1,5 +1,6 @@
 //! mp3lab bench file.mp3 [reps] [frames]    best time to decode a file held in memory, one thread
 //! mp3lab dump  file.mp3 out.f32 [frames]   interleaved 32-bit float samples
+//! mp3lab compare file.mp3 ref.f32 [frames] largest difference with samples in the format of dump
 //!
 //! `frames` is the number of frames per batch, 8 by default. `--mono` mixes stereo to mono and
 //! `--half` gives half the sample rate, both for less work. `--min-rate=16000` halves the rate only
@@ -29,7 +30,7 @@ fn main() {
         }
     }
     if a.len() < 3 {
-        eprintln!("usage: mp3lab bench file.mp3 [reps] [frames] | mp3lab dump file.mp3 out.f32 [frames]; options: --mono --half --min-rate=HZ --no-gapless");
+        eprintln!("usage: mp3lab bench file.mp3 [reps] [frames] | mp3lab dump file.mp3 out.f32 [frames] | mp3lab compare file.mp3 ref.f32 [frames]; options: --mono --half --min-rate=HZ --no-gapless");
         std::process::exit(2);
     }
     let frames = a.get(4).map_or(8, |f| f.parse().expect("frames: a number"));
@@ -62,6 +63,26 @@ fn main() {
                 }
             }
         });
+    } else if a[1] == "compare" {
+        let reference = std::fs::read(&a[3]).expect("cannot read the reference");
+        let mut want = reference.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]));
+        let expected = want.len();
+        let (mut worst, mut peak, mut missing) = (0f32, 0f32, 0);
+        let n = run(d, &mut |b, n| {
+            for i in 0..n {
+                for b in &b[..f.channels] {
+                    match want.next() {
+                        Some(w) => {
+                            worst = worst.max((b[i] - w).abs());
+                            peak = peak.max(w.abs());
+                        }
+                        None => missing += 1,
+                    }
+                }
+            }
+        });
+        println!("difference={worst:.1e} peak={peak:.3} samples={} expected={expected}", n * f.channels);
+        std::process::exit((missing > 0 || want.next().is_some()) as i32);
     } else {
         let mut best = f64::MAX;
         let mut init = f64::MAX;

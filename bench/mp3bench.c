@@ -1,6 +1,7 @@
-/* mp3bench file.mp3 [reps] [decoder]
+/* mp3bench file.mp3 [reps] [decoder] [dump.f32]
  * Demuxes the file into memory, then times decoding alone on one thread.
- * Prints: <best ms> ms  <x> x  seconds=<s>  hash=<FNV-1a of the decoded samples> */
+ * Prints: <best ms> ms  <x> x  seconds=<s>  hash=<FNV-1a of the decoded samples>
+ * dump.f32 receives the samples of mp3float, interleaved. */
 #include <libavcodec/avcodec.h>
 #include <libavformat/avformat.h>
 #include <libavutil/mem.h>
@@ -22,6 +23,7 @@ int main(int argc, char **argv)
     uint64_t hash = 1469598103934665603ULL;
     double best = 1e30, seconds = 0;
     int reps, n = 0, stream;
+    FILE *dump = NULL;
 
     if (argc < 2)
         return 2;
@@ -59,6 +61,9 @@ int main(int argc, char **argv)
     if (!codec)
         return 1;
 
+    if (argc > 4 && !(dump = fopen(argv[4], "wb")))
+        return 1;
+
     /* pass 0 hashes the output and is not timed */
     for (int r = 0; r <= reps; r++) {
         AVCodecContext *ctx = avcodec_alloc_context3(codec);
@@ -84,11 +89,19 @@ int main(int argc, char **argv)
                 for (int ch = 0; ch < frame->ch_layout.nb_channels; ch++)
                     for (size_t k = 0; k < bytes; k++)
                         hash = (hash ^ frame->extended_data[ch][k]) * 1099511628211ULL;
+                if (dump && frame->format == AV_SAMPLE_FMT_FLTP)
+                    for (int i = 0; i < frame->nb_samples; i++)
+                        for (int ch = 0; ch < frame->ch_layout.nb_channels; ch++)
+                            if (fwrite((float *)frame->extended_data[ch] + i, 4, 1, dump) != 1)
+                                return 1;
             }
         }
         t = now() - t;
         if (r && t < best)
             best = t;
+        if (dump && fclose(dump))
+            return 1;
+        dump = NULL;
         if (!rate)
             return 1;
         seconds = (double)samples / rate;

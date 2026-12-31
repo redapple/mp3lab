@@ -50,7 +50,8 @@ a few percent. It is a prototype, not meant for upstream as is.
 
 ## Android app
 
-The `android` workflow publishes an APK as a pre-release. Choose an MP3 file; it
-times stock, 11-bit and 10-bit table builds on each core cluster.
+The `android` workflow publishes an APK as a pre-release. Choose one or more MP3 files; on each
+core cluster it times FFmpeg (stock, and patched with 11-bit and 10-bit tables) and the Rust
+decoder of `decoder/`, whose samples it also compares with stock FFmpeg's.
 
 The patches modify FFmpeg and are under FFmpeg's LGPL 2.1 or later.

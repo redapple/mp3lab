@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Cross-builds the three decoders for arm64 Android into jniLibs.
+# Cross-builds the decoders for arm64 Android into jniLibs: three FFmpeg builds and decoder/.
 # They are named lib*.so so that Android installs them as executable files.
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -28,3 +28,8 @@ build() { # name source extra-cflags
 build stock src-stock ""
 build fast11 src-fast "-DMPA_HUFF_FAST_BITS=11"
 build fast10 src-fast "-DMPA_HUFF_FAST_BITS=10"
+
+rustup target add aarch64-linux-android
+CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC" cargo build --release --locked \
+    --manifest-path "$ROOT/decoder/Cargo.toml" --target aarch64-linux-android --target-dir "$W/rust"
+"$TC/llvm-strip" -o "$OUT/libbench_mp3lab.so" "$W/rust/aarch64-linux-android/release/mp3lab"
