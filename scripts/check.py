@@ -190,6 +190,9 @@ def main():
         channels, rate = 1 if "-mono-" in name else 2, int(name.split("-")[1])
         if len(trimmed) != 5 * rate * channels or len(mp3lab(MP3LAB, f, "--half")) // channels not in (5 * rate // 2, (5 * rate + 1) // 2):
             failed.append(f"{name}: gapless gives {len(trimmed) // channels} samples, not {5 * rate}")
+        # on x86-64, the code for CPUs without AVX2
+        if (e := error(ref, mp3lab(MP3LAB, f, "--no-gapless", "--no-avx2"), peak(ref))) > LIMIT:
+            failed.append(f"{name}: --no-avx2, largest error {e:.1e}")
         for frames_ in ("1", "3", "32"):
             if mp3lab(MP3LAB, f, frames_) != trimmed:
                 failed.append(f"{name}: differs with {frames_} frames per batch")

@@ -4,11 +4,10 @@
 //! are decoded in one loop, which hides the latency of the table lookups. The loop only stores
 //! table entries; `dequant` turns them into floats.
 
+use crate::BATCH;
 use crate::tables::*;
 
 pub const LANES: usize = 4;
-/// Most streams per batch.
-pub const BATCH: usize = 64;
 const BITS: u32 = 11;
 const GROUP: usize = 5; // lookups per 64-bit load, 5 * 11 <= 57
 const LBITS: u32 = 12; // tables with linbits
@@ -175,6 +174,7 @@ struct Queue {
     len: usize,
 }
 
+hot! {
 /// Queues the stream for the loop that its next region needs.
 fn enqueue(q: &mut [Queue; 2], s: &mut Stream, id: usize) {
     while s.region < 3 {
@@ -189,6 +189,7 @@ fn enqueue(q: &mut [Queue; 2], s: &mut Stream, id: usize) {
         s.region += 1;
     }
 }
+}
 
 #[derive(Clone, Copy)]
 struct Lane {
@@ -201,6 +202,7 @@ struct Lane {
 }
 const IDLE: usize = usize::MAX;
 
+hot! {
 /// Decodes up to `BATCH` streams. Memory use is bounded whatever the data, given `PAD`
 /// readable bytes after each stream's end.
 ///
@@ -231,7 +233,9 @@ pub unsafe fn decode(t: &Tables, st: &mut [Stream], buf: *const u8) {
         quads(t, st, buf);
     }
 }
+}
 
+hot! {
 /// Reads a pair whose entry is 0.
 #[inline(never)]
 unsafe fn long_pair<const LIN: bool>(t: &Tables, st: &[Stream], buf: *const u8, l: &mut Lane) {
@@ -256,7 +260,9 @@ unsafe fn long_pair<const LIN: bool>(t: &Tables, st: &[Stream], buf: *const u8, 
         l.left -= 1;
     }
 }
+}
 
+hot! {
 /// Finishes a region with less than a group left, then loads the next one. False if there is
 /// none for this loop.
 #[inline(never)]
@@ -312,7 +318,9 @@ unsafe fn next_region<const G: usize, const B: u32, const LIN: bool>(
         }
     }
 }
+}
 
+hot! {
 unsafe fn pairs<const G: usize, const B: u32, const LIN: bool>(
     t: &Tables, st: &mut [Stream], buf: *const u8, q: &mut [Queue; 2],
 ) {
@@ -401,6 +409,7 @@ unsafe fn pairs<const G: usize, const B: u32, const LIN: bool>(
         }
     }
 }
+}
 
 #[derive(Clone, Copy)]
 struct QLane {
@@ -412,6 +421,7 @@ struct QLane {
     id: usize,
 }
 
+hot! {
 /// Decodes quads up to the end of each stream.
 unsafe fn quads(t: &Tables, st: &mut [Stream], buf: *const u8) {
     let mut idle_out = [0u16; 160];
@@ -481,4 +491,5 @@ unsafe fn quads(t: &Tables, st: &mut [Stream], buf: *const u8) {
             }
         }
     }
+}
 }

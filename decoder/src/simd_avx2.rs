@@ -23,6 +23,7 @@ pub fn set(x: f32) -> V { unsafe { _mm256_set1_ps(x) } }
 pub fn zero() -> V { unsafe { _mm256_setzero_ps() } }
 #[inline(always)]
 pub fn neg(a: V) -> V { unsafe { _mm256_xor_ps(a, _mm256_set1_ps(-0.0)) } }
+#[inline(always)]
 pub fn lanes(f: impl Fn(usize) -> f32) -> V {
     let a: [f32; LANES] = std::array::from_fn(f);
     unsafe { _mm256_loadu_ps(a.as_ptr()) }

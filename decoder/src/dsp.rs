@@ -1,12 +1,12 @@
 //! Everything after dequantisation. Each SIMD lane is one granule of one channel. The vectors have
-//! 8 lanes (`simd_avx2.rs`), or 4 on ARM (`simd_neon.rs`) and with the `sse2` feature
+//! 8 lanes (`simd_avx2.rs`), or 4 on ARM (`simd_neon.rs`) and on x86-64 without AVX2
 //! (`simd_sse2.rs`): 4 or 2 consecutive
 //! granules of 2 channels, or 8 or 4 of a mono file. Data is transposed once on the way
 //! in and once on the way out; antialiasing, IMDCT, DCT-32 and window are plain vertical code.
 //! What a granule needs from the one before is a lane shift, with a carry from the last group.
 
-pub use crate::simd::{LANES, V};
-use crate::simd::*;
+pub use super::simd::{LANES, V};
+use super::simd::*;
 use std::f64::consts::PI;
 
 /// Transform type of one granule.
@@ -161,6 +161,7 @@ pub struct Synth {
 pub type Second = ([*const f32; LANES], [Block; LANES]);
 
 impl Synth {
+    hot! {
     pub fn new() -> Box<Synth> {
         // SAFETY: all fields are valid when zeroed; the constants are set right after.
         let mut s: Box<Synth> = unsafe { Box::new_zeroed().assume_init() };
@@ -168,13 +169,9 @@ impl Synth {
         s.set_blocks([Block::default(); LANES]);
         s
     }
-
-    pub fn reset(&mut self) {
-        self.ovl = [[zero(); 18]; 32];
-        self.z = [[[zero(); 33]; 32]; 2];
-        self.ovl_sb = 0;
     }
 
+    hot! {
     fn set_blocks(&mut self, b: [Block; LANES]) {
         self.blocks = b;
         for part in 0..2 {
@@ -192,7 +189,9 @@ impl Synth {
         }
         self.any_short = b.iter().any(|b| b.kind == 2);
     }
+    }
 
+    hot! {
     /// `transform`, with the stack at a fixed place in its page. Spilled registers whose address
     /// shares its low 12 bits with data in `self` make the CPU see false dependencies: without
     /// this, some runs are 10 to 40% slower, depending on where the stack happens to be.
@@ -211,7 +210,9 @@ impl Synth {
         unsafe { self.transform::<CH, HALF>(xr, blocks, second, nonzero, pcm) };
         std::hint::black_box(&page);
     }
+    }
 
+    hot! {
     /// Lines in, samples out, for `LANES` granules. `CH` is 1 or 2: with 2, even lanes are the left
     /// channel. No line at `nonzero` or above may be other than 0. `second` allows a granule to
     /// be the sum of two with different transforms.
@@ -263,7 +264,9 @@ impl Synth {
             }
         }
     }
+    }
 
+    hot! {
     unsafe fn lines_to_subbands<const CH: usize, const HALF: bool>(
         &mut self, xr: [*const f32; LANES], blocks: [Block; LANES], sb: usize,
     ) {
@@ -279,7 +282,9 @@ impl Synth {
         self.antialias(sb);
         self.imdct::<CH, HALF>(sb);
     }
+    }
 
+    hot! {
     #[inline(never)]
     fn antialias(&mut self, sb: usize) {
         for b in 1..sb {
@@ -292,7 +297,9 @@ impl Synth {
             }
         }
     }
+    }
 
+    hot! {
     #[inline(never)]
     fn imdct<const CH: usize, const HALF: bool>(&mut self, sb: usize) {
         let all = if HALF { 16 } else { 32 };
@@ -367,7 +374,9 @@ impl Synth {
         }
         self.ovl_sb = sb;
     }
+    }
 
+    hot! {
     #[inline(never)]
     fn dct<const HALF: bool>(&mut self) {
         self.flip ^= 1;
@@ -390,7 +399,9 @@ impl Synth {
             }
         }
     }
+    }
 
+    hot! {
     #[inline(never)]
     fn window<const CH: usize, const HALF: bool>(&mut self) {
         // n samples per time slot; row i of z is DCT output i, or 2i for HALF
@@ -432,6 +443,7 @@ impl Synth {
             self.out[n * t] = sub(s[0], s[1]);
             self.out[n * t + mid] = s[2];
         }
+    }
     }
 }
 
@@ -508,9 +520,11 @@ mod tests {
     }
 
     /// `two`: every granule is the sum of two with their own block types.
+    #[allow(unused_unsafe)] // only the AVX2 module needs it
     fn compare<const CH: usize, const HALF: bool>(two: bool) {
         let mut seed = 7;
-        let mut s = Synth::new();
+        // SAFETY: the test has checked the CPU.
+        let mut s = unsafe { Synth::new() };
         let mut naive: Vec<Naive> =
             (0..2 * CH).map(|_| Naive { ovl: [[0.0; 18]; 32], v: vec![[0.0; 64]; 16] }).collect();
         let (mut err, mut peak) = (0f64, 0f64);
@@ -553,6 +567,9 @@ mod tests {
 
     #[test]
     fn matches_the_formulas() {
+        if !super::super::available() {
+            return println!("not on this CPU");
+        }
         compare::<1, false>(false);
         compare::<2, false>(false);
         compare::<1, true>(false);

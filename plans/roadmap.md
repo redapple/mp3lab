@@ -46,7 +46,7 @@ are built without SIMD.
   `mp3float` (12 s synthetic track, ms, FFmpeg / with the 10-bit Huffman patch / this): 128k 9.08 / 7.85 / 3.33,
   V0 11.99 / 9.12 / 3.89, 320k 12.23 / 9.01 / 3.85. On a Galaxy S10e, six songs:
   1.90 times on the small cores, 1.84 on the medium ones, 3.0 on the big ones.
-- **Runtime CPU detection**, instead of building for `x86-64-v3` or with `sse2`.
+- **Runtime CPU detection:** done. The decoder is compiled for AVX2 and for SSE2, see `lib.rs`.
 - **Finish or drop the FFmpeg port** of the interleaved Huffman loop. The experiment gave 1.18× at
   128k and 1.33× at 320k over the first patch, but stopped without output on the V0 file, and it
   is not in the repository.

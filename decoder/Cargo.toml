@@ -12,6 +12,3 @@ debug = 1
 
 [lib]
 doctest = false
-
-[features]
-sse2 = [] # SSE2 only: 4-wide transforms and dequantisation

@@ -61,9 +61,9 @@ def build():
     print("building: Rust decoders", flush=True)
     for v, cpu in (("base", "x86-64"), ("v3", "x86-64-v3")):
         t = os.path.join(W, "rust-" + v)
-        sh(["cargo", "build", "--release", "--locked", "--target-dir", t] + (["--features", "ours"] if v == "v3" else []),
+        sh(["cargo", "build", "--release", "--locked", "--target-dir", t],
            "rust", os.path.join(ROOT, "bench/race"), {"RUSTFLAGS": "-C target-cpu=" + cpu})
-        names = ["rusty_mp3", "nanomp3", "symphonia"] + (["mp3lab", "mp3lab-2", "mp3lab-mono-half"] if v == "v3" else [])
+        names = ["rusty_mp3", "nanomp3", "symphonia", "mp3lab", "mp3lab-2", "mp3lab-sse2", "mp3lab-mono-half"]
         runs += [(n, v, [t + "/release/race", n]) for n in names]
 
     print("building: FFmpeg, stock and patched", flush=True)
@@ -97,7 +97,7 @@ def main():
     runs = build()
     cpu = re.search(r"model name\s*: (.*)", open("/proc/cpuinfo").read())
     print(f"\n{cpu[1] if cpu else 'unknown CPU'}, core {a.core}, best of {a.rounds} rounds\n")
-    ours = {"mp3lab": "mp3lab, 8 frames", "mp3lab-2": "mp3lab, 2 frames"}
+    ours = {"mp3lab": "mp3lab, 8 frames", "mp3lab-2": "mp3lab, 2 frames", "mp3lab-sse2": "mp3lab, SSE2"}
     for f in a.files:
         best, secs = {}, None
         for r in range(a.rounds):

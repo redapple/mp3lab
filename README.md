@@ -5,9 +5,9 @@ Experiments on faster MP3 decoding: a patch for FFmpeg, and a decoder written in
 ## Rust decoder
 
 [`decoder/`](decoder/README.md) decodes MPEG-1, 2 and 2.5 Layer III, several frames at a time.
-It needs x86-64: AVX2 by default, or SSE2 as a separate build. There is no ARM version yet.
+It runs on x86-64, where it uses AVX2 if the CPU has it and SSE2 otherwise, and on 64-bit ARM.
 
-One performance core of an i7-1370P, AVX2 build, 100 music tracks, times realtime:
+One performance core of an i7-1370P, with AVX2, 100 music tracks, times realtime:
 
 | Decoder | 128k | V0 | 320k |
 |---------|-----:|---:|-----:|

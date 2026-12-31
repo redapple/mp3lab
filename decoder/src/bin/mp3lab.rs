@@ -6,6 +6,7 @@
 //! `frames` is the number of frames per batch, 8 by default. `--mono` mixes stereo to mono and
 //! `--half` gives half the sample rate, both for less work. `--min-rate=16000` halves the rate only
 //! of files where the result is at least that. `--no-gapless` keeps the encoder delay and padding.
+//! `--no-avx2` decodes as on a CPU without it.
 
 use mp3lab::{Decoder, MAX_SAMPLES, Options};
 use std::io::Write;
@@ -16,10 +17,12 @@ fn main() {
     let mut min_rate = None;
     let mut mono = false;
     let mut gapless = true;
+    let mut no_avx2 = false;
     for f in &flags {
         match f.as_str() {
             "--mono" => mono = true,
             "--no-gapless" => gapless = false,
+            "--no-avx2" => no_avx2 = true,
             "--half" => min_rate = min_rate.or(Some(0)),
             _ => match f.strip_prefix("--min-rate=").and_then(|v| v.parse().ok()) {
                 Some(v) => min_rate = Some(v),
@@ -31,7 +34,7 @@ fn main() {
         }
     }
     if a.len() < 3 {
-        eprintln!("usage: mp3lab bench file.mp3 [reps] [frames] | mp3lab dump file.mp3 out.f32 [frames] | mp3lab cut file.mp3 out.mp3 seconds | mp3lab compare file.mp3 ref.f32 [frames]; options: --mono --half --min-rate=HZ --no-gapless");
+        eprintln!("usage: mp3lab bench file.mp3 [reps] [frames] | mp3lab dump file.mp3 out.f32 [frames] | mp3lab cut file.mp3 out.mp3 seconds | mp3lab compare file.mp3 ref.f32 [frames]; options: --mono --half --min-rate=HZ --no-gapless --no-avx2");
         std::process::exit(2);
     }
     if a[1] == "cut" {
@@ -42,14 +45,14 @@ fn main() {
         return;
     }
     let frames = a.get(4).map_or(8, |f| f.parse().expect("frames: a number"));
-    let options = Options { frames, mono, min_rate, gapless };
+    let options = Options { frames, mono, min_rate, gapless, no_avx2 };
     let data = std::fs::read(&a[2]).expect("cannot read the file");
     let mut bufs = [vec![0f32; MAX_SAMPLES], vec![0f32; MAX_SAMPLES]];
     let Some(d) = Decoder::with_options(&data, options) else {
         eprintln!("no Layer III frame in {}", a[2]);
         std::process::exit(1);
     };
-    let f = d.format();
+    let (f, simd) = (d.format(), d.simd());
     let mut run = |mut d: Decoder, sink: &mut dyn FnMut(&[Vec<f32>; 2], usize)| {
         let mut total = 0;
         loop {
@@ -106,6 +109,6 @@ fn main() {
             best = best.min(t.elapsed().as_secs_f64());
         }
         let secs = n as f64 / f.sample_rate as f64;
-        println!("{:.2} ms  {:.0} x  seconds={secs:.1}  (setup {:.2} ms, not counted)", best * 1e3, secs / best, init * 1e3);
+        println!("{:.2} ms  {:.0} x  seconds={secs:.1}  {simd}  (setup {:.2} ms, not counted)", best * 1e3, secs / best, init * 1e3);
     }
 }

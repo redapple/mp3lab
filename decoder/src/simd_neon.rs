@@ -23,6 +23,7 @@ pub fn set(x: f32) -> V { unsafe { vdupq_n_f32(x) } }
 pub fn zero() -> V { set(0.0) }
 #[inline(always)]
 pub fn neg(a: V) -> V { unsafe { vnegq_f32(a) } }
+#[inline(always)]
 pub fn lanes(f: impl Fn(usize) -> f32) -> V {
     let a: [f32; LANES] = std::array::from_fn(f);
     unsafe { vld1q_f32(a.as_ptr()) }

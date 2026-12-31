@@ -40,7 +40,6 @@ fn symph(d: &'static [u8], s: Sink) {
         }
     }
 }
-#[cfg(feature = "ours")]
 fn ours(d: &[u8], o: mp3lab::Options, s: Sink) {
     let mut m = mp3lab::Decoder::with_options(d, o).unwrap();
     let ch = m.format().channels;
@@ -61,9 +60,10 @@ fn main() {
     let d: &'static [u8] = std::fs::read(&a[2]).unwrap().leak();
     let run = |s: Sink| match &a[1][..] {
         "rusty_mp3" => rusty(d, s), "nanomp3" => nano(d, s), "symphonia" => symph(d, s),
-        #[cfg(feature = "ours")] "mp3lab" => ours(d, Default::default(), s),
-        #[cfg(feature = "ours")] "mp3lab-2" => ours(d, mp3lab::Options { frames: 2, ..Default::default() }, s),
-        #[cfg(feature = "ours")] "mp3lab-mono-half" =>
+        "mp3lab" => ours(d, Default::default(), s),
+        "mp3lab-sse2" => ours(d, mp3lab::Options { no_avx2: true, ..Default::default() }, s),
+        "mp3lab-2" => ours(d, mp3lab::Options { frames: 2, ..Default::default() }, s),
+        "mp3lab-mono-half" =>
             ours(d, mp3lab::Options { mono: true, min_rate: Some(0), ..Default::default() }, s),
         n => panic!("unknown decoder {n}"),
     };
