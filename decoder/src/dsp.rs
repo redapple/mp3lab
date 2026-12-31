@@ -1,5 +1,6 @@
 //! Everything after dequantisation. Each SIMD lane is one granule of one channel. The vectors have
-//! 8 lanes (`simd_avx2.rs`), or 4 with the `sse2` feature (`simd_sse2.rs`): 4 or 2 consecutive
+//! 8 lanes (`simd_avx2.rs`), or 4 on ARM (`simd_neon.rs`) and with the `sse2` feature
+//! (`simd_sse2.rs`): 4 or 2 consecutive
 //! granules of 2 channels, or 8 or 4 of a mono file. Data is transposed once on the way
 //! in and once on the way out; antialiasing, IMDCT, DCT-32 and window are plain vertical code.
 //! What a granule needs from the one before is a lane shift, with a carry from the last group.

@@ -1,23 +1,27 @@
 //! MPEG-1, 2 and 2.5 Layer III decoder built for throughput: it decodes several frames per batch,
 //! interleaving their Huffman codes and running the transforms across them.
 //!
-//! x86-64 only for now: built for AVX2, FMA and BMI2, or for SSE2 with the `sse2` feature. Damaged granules come out silent.
+//! 64-bit ARM, or x86-64: built for AVX2, FMA and BMI2, or for SSE2 with the `sse2` feature.
+//! Damaged granules come out silent.
 
-#[cfg(all(
-    not(feature = "sse2"),
-    not(all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "bmi2"))
-))]
-compile_error!("build with -C target-cpu=x86-64-v3 or better, or with the sse2 feature");
+#[cfg(not(any(
+    target_arch = "aarch64",
+    all(target_arch = "x86_64", feature = "sse2"),
+    all(target_arch = "x86_64", target_feature = "avx2", target_feature = "fma", target_feature = "bmi2")
+)))]
+compile_error!("build for aarch64, or x86-64 with -C target-cpu=x86-64-v3 or better, or with the sse2 feature");
 
 pub mod dsp;
 pub mod huff;
-#[cfg_attr(not(feature = "sse2"), path = "simd_avx2.rs")]
-#[cfg_attr(feature = "sse2", path = "simd_sse2.rs")]
+#[cfg_attr(target_arch = "aarch64", path = "simd_neon.rs")]
+#[cfg_attr(all(not(target_arch = "aarch64"), feature = "sse2"), path = "simd_sse2.rs")]
+#[cfg_attr(all(not(target_arch = "aarch64"), not(feature = "sse2")), path = "simd_avx2.rs")]
 mod simd;
 mod tables;
 
 use dsp::{Block, Synth};
 use huff::{BATCH, Stream};
+#[cfg(all(target_arch = "x86_64", not(feature = "sse2")))]
 use std::arch::x86_64::*;
 use tables::*;
 
@@ -250,7 +254,7 @@ pub struct Decoder<'a> {
     pow43: Vec<f32>,
     /// By the 10 upper bits of a pair's table entry (two values below 16 and their signs), the
     /// two lines before the gain.
-    #[cfg(feature = "sse2")]
+    #[cfg(any(feature = "sse2", target_arch = "aarch64"))]
     pair43: Box<[[f32; 2]; 1024]>,
     gain: Vec<f32>, // 2^((i - 400) / 4)
 }
@@ -331,7 +335,7 @@ impl<'a> Decoder<'a> {
             main_len: 0,
             long_pairs: std::array::from_fn(|n| BAND_LONG[h.rate][..n].iter().map(|&x| x as u16).sum::<u16>() / 2),
             pow43: (0..8207).map(|i| (i as f64).powf(4.0 / 3.0) as f32).collect(),
-            #[cfg(feature = "sse2")]
+            #[cfg(any(feature = "sse2", target_arch = "aarch64"))]
             pair43: Box::new(std::array::from_fn(|i| {
                 let line = |v: usize, sign: usize| (v as f64).powf(4.0 / 3.0) as f32 * if sign == 1 { -1.0 } else { 1.0 };
                 [line(i & 15, i >> 8 & 1), line(i >> 4 & 15, i >> 9)]
@@ -723,7 +727,7 @@ impl<'a> Decoder<'a> {
 
     /// Table entries of stream `id` to lines of lane `l`; returns the end of the lines that may
     /// not be 0.
-    #[cfg(not(feature = "sse2"))]
+    #[cfg(not(any(feature = "sse2", target_arch = "aarch64")))]
     fn dequant(&mut self, id: usize, l: usize) -> usize {
         let s = &self.streams[id];
         if s.bad {
@@ -813,7 +817,7 @@ impl<'a> Decoder<'a> {
         }
     }
 
-    #[cfg(feature = "sse2")]
+    #[cfg(any(feature = "sse2", target_arch = "aarch64"))]
     fn dequant(&mut self, id: usize, l: usize) -> usize {
         let s = &self.streams[id];
         if s.bad {
@@ -840,18 +844,17 @@ impl<'a> Decoder<'a> {
                 if lin == 0 {
                     // both values and their signs from one entry, 2 pairs at a time
                     let pair = |i: usize| {
-                        let v = *s.pairs.as_ptr().add(i) as usize >> 6;
-                        _mm_castsi128_ps(_mm_loadl_epi64(self.pair43.as_ptr().add(v).cast()))
+                        &*self.pair43.as_ptr().add(*s.pairs.as_ptr().add(i) as usize >> 6)
                     };
                     let mut i = start;
                     while i < end {
-                        let v = _mm_movelh_ps(pair(i), pair(i + 1));
-                        _mm_storeu_ps(o.add(2 * i), _mm_mul_ps(v, _mm_loadu_ps(g.add(2 * i))));
+                        let v = simd::two_pairs(pair(i), pair(i + 1));
+                        simd::store(o.add(2 * i), simd::mul(v, simd::load(g.add(2 * i))));
                         i += 2;
                     }
                     continue;
                 }
-                // SSE2 has no shifts by a different amount in each lane
+                // one by one: SSE2 has no shifts by a different amount in each lane
                 for i in start..end {
                     let v = s.pairs[i] as u32;
                     let (mut x, mut y) = (v >> 6 & 15, v >> 10 & 15);
@@ -874,16 +877,9 @@ impl<'a> Decoder<'a> {
                     dst[2 * i + 1] = signed(self.pow43[y as usize], sy) * *g.add(2 * i + 1);
                 }
             }
-            // a quad: which of the 4 lines are not 0 in bits 6 to 9, their signs in 10 to 13
-            let mag = _mm_setr_epi32(1 << 6, 1 << 7, 1 << 8, 1 << 9);
-            let sgn = _mm_setr_epi32(1 << 10, 1 << 11, 1 << 12, 1 << 13);
             let mut at = 2 * end;
             for q in 0..s.nb_quads as usize {
-                let v = _mm_set1_epi32(s.quads[q] as i32);
-                let is = |bit| _mm_cmpeq_epi32(_mm_and_si128(v, bit), bit);
-                let negative = _mm_and_si128(is(sgn), _mm_set1_epi32(i32::MIN));
-                let f = _mm_xor_ps(_mm_loadu_ps(g.add(at)), _mm_castsi128_ps(negative));
-                _mm_storeu_ps(o.add(at), _mm_and_ps(f, _mm_castsi128_ps(is(mag))));
+                simd::store(o.add(at), simd::quad(s.quads[q], simd::load(g.add(at))));
                 at += 4;
             }
             dst[at..].fill(0.0);

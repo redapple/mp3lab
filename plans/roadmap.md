@@ -42,7 +42,10 @@ are built without SIMD.
 
 - **Conformance:** run the ISO 11172-4 and 13818-4 test vectors.
 - **AVX-512:** 16 lanes, so 4 stereo frames at a time. Guess: 25 to 40% faster, on servers only.
-- **ARM (NEON):** 4 lanes hold one stereo frame, the layout of `simd_sse2.rs`, and it needs only a `simd_neon.rs` for the transforms. Needed for the Android app.
+- **ARM (NEON):** done, `simd_neon.rs`. On a Cortex-A78, 2.7 to 3.2 times the speed of FFmpeg's
+  `mp3float` (12 s synthetic track, ms, FFmpeg / with the 10-bit Huffman patch / this): 128k 9.08 / 7.85 / 3.33,
+  V0 11.99 / 9.12 / 3.89, 320k 12.23 / 9.01 / 3.85. Left: small cores, the Android app, values
+  with linbits (decoded one by one).
 - **Runtime CPU detection**, instead of building for `x86-64-v3` or with `sse2`.
 - **Finish or drop the FFmpeg port** of the interleaved Huffman loop. The experiment gave 1.18× at
   128k and 1.33× at 320k over the first patch, but stopped without output on the V0 file, and it

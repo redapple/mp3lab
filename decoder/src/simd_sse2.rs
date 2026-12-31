@@ -62,3 +62,25 @@ pub fn transpose(r: [V; 4]) -> [V; 4] {
 pub unsafe fn load(p: *const f32) -> V { unsafe { _mm_loadu_ps(p) } }
 #[inline(always)]
 pub unsafe fn store(p: *mut f32, v: V) { unsafe { _mm_storeu_ps(p, v) } }
+
+/// Two pairs of lines.
+#[inline(always)]
+pub fn two_pairs(a: &[f32; 2], b: &[f32; 2]) -> V {
+    unsafe {
+        let half = |p: &[f32; 2]| _mm_castsi128_ps(_mm_loadl_epi64(p.as_ptr().cast()));
+        _mm_movelh_ps(half(a), half(b))
+    }
+}
+
+/// The 4 lines of a quad from its table entry and their gains: which are not 0 in bits 6 to 9,
+/// their signs in 10 to 13.
+#[inline(always)]
+pub fn quad(entry: u16, gains: V) -> V {
+    unsafe {
+        let v = _mm_set1_epi32(entry as i32);
+        let is = |bit| _mm_cmpeq_epi32(_mm_and_si128(v, bit), bit);
+        let mag = is(_mm_setr_epi32(1 << 6, 1 << 7, 1 << 8, 1 << 9));
+        let sign = _mm_and_si128(is(_mm_setr_epi32(1 << 10, 1 << 11, 1 << 12, 1 << 13)), _mm_set1_epi32(i32::MIN));
+        _mm_and_ps(_mm_xor_ps(gains, _mm_castsi128_ps(sign)), _mm_castsi128_ps(mag))
+    }
+}
