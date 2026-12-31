@@ -1,0 +1,66 @@
+Optional second patch for FFmpeg: apply after mp3-huffman-upstream.patch.
+
+avcodec/mpegaudiodec: read several quads per 64-bit load
+
+Decode up to 5 quads from one load, as is already done for pairs.
+Output is unchanged.
+
+diff --git a/libavcodec/mpegaudiodec_template.c b/libavcodec/mpegaudiodec_template.c
+index 5a4fab90..a0fffe04 100644
+--- a/libavcodec/mpegaudiodec_template.c
++++ b/libavcodec/mpegaudiodec_template.c
+@@ -890,7 +890,8 @@ static int huffman_decode(MPADecodeContext *s, GranuleDef *g,
+     quadtab  = ff_huff_quad_fast[g->count1table_select];
+     last_pos = 0;
+     while (s_index <= 572) {
+-        unsigned e;
++        uint64_t w;
++        int k;
+         if (pos >= limit) {
+             pos = sync_bits(&s->gb, pos);
+             if (pos >= end_pos) {
+@@ -912,23 +913,31 @@ static int huffman_decode(MPADecodeContext *s, GranuleDef *g,
+                     break;
+             }
+         }
+-        last_pos = pos;
+ 
+-        e = quadtab[PEEK64(buf, pos) >> (64 - MPA_QUAD_FAST_BITS)];
+-        for (int n = 0; n < 4; n++) {
+-            uint32_t mask = -(e >> (3 - n) & 1);
+-            uint32_t sign = e << (16 + n);
+-            uint32_t v    = AV_RN32A(RENAME(exp_table) + exponents[s_index + n]) & mask;
++        w = PEEK64(buf, pos);
++        /* the window holds several quads */
++        k = 57 / MPA_QUAD_FAST_BITS;
++        do {
++            unsigned e = quadtab[w >> (64 - MPA_QUAD_FAST_BITS)];
++            int len    = e >> 8 & 15;
++
++            for (int n = 0; n < 4; n++) {
++                uint32_t mask = -(e >> (3 - n) & 1);
++                uint32_t sign = e << (16 + n);
++                uint32_t v    = AV_RN32A(RENAME(exp_table) + exponents[s_index + n]) & mask;
+ #if USE_FLOATS
+-            v ^= sign & 0x80000000U;
++                v ^= sign & 0x80000000U;
+ #else
+-            sign = -(sign >> 31);
+-            v    = (v ^ sign) - sign;
++                sign = -(sign >> 31);
++                v    = (v ^ sign) - sign;
+ #endif
+-            AV_WN32A(g->sb_hybrid + s_index + n, v);
+-        }
+-        pos     += e >> 8 & 15;
+-        s_index += 4;
++                AV_WN32A(g->sb_hybrid + s_index + n, v);
++            }
++            last_pos = pos;
++            w      <<= len;
++            pos     += len;
++            s_index += 4;
++        } while (--k && pos < limit && s_index <= 572);
+     }
+     sync_bits(&s->gb, pos);
+     /* skip extension bits */
