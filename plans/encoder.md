@@ -1,6 +1,6 @@
 # A fast MP3 encoder
 
-State on 1 January 2027: `encoder/` makes valid files at about 2,700 times realtime on one core of a cloud
+State on 1 January 2027: `encoder/` makes valid files at about 2,450 times realtime on one core of a cloud
 Xeon, where Helix 5.2.4 (gcc -O3) makes 560. What it does and the measurements are in
 [its README](../encoder/README.md).
 

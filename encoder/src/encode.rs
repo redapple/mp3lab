@@ -31,12 +31,32 @@ const FINEST: i32 = 146;
 const CANDIDATES: [[u8; 3]; 7] = [[0, 0, 0], [1, 1, 1], [2, 3, 3], [5, 6, 6], [7, 8, 9], [10, 11, 12], [13, 15, 15]];
 const ROW: [u8; 16] = [0, 1, 2, 3, 4, 4, 5, 5, 6, 6, 6, 6, 6, 6, 6, 6];
 
+/// Tables without linbits, in the order of `Codes::all`, and the largest value of each.
+const LANE: [u8; 13] = [1, 2, 3, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15];
+const LARGEST: [u16; 13] = [1, 2, 2, 3, 3, 5, 5, 5, 7, 7, 7, 15, 15];
+/// By largest value: all ones for what cannot code it.
+static UNFIT: [[u16; 16]; 16] = {
+    let mut m = [[0xffff; 16]; 16];
+    let mut i = 0;
+    while i < 16 * 13 {
+        if LARGEST[i % 13] as usize >= i / 13 { m[i / 13][i % 13] = 0; }
+        i += 1;
+    }
+    m
+};
+
+#[repr(C, align(32))]
+struct Lengths([[u8; 16]; 256]);
+
 struct Codes {
     /// By code table, then x | y << 4 | sign x << 8 | sign y << 9: code with its signs, length << 24
     pair: Box<[[u32; 1024]; 16]>,
     /// By row of `CANDIDATES` (7: tables with linbits), then x | y << 4: the lengths for each
     /// candidate without signs, and the number of 15s, 16 bits each
     cost: Box<[[u64; 256]; 8]>,
+    /// By x | y << 4: the lengths for each table of `LANE`, then those of the tables with linbits
+    /// (16 on, 24 on), and the number of 15s
+    all: Box<Lengths>,
     /// By table, then the values of a quad and its signs << 4: as `pair`
     quad: [[u32; 256]; 2],
 }
@@ -81,6 +101,15 @@ impl Codes {
             let n15 = (i & 15 == 15) as u64 + (i >> 4 == 15) as u64;
             cost[7][i] = len[14][i] as u64 | (len[15][i] as u64) << 16 | n15 << 48;
         }
+        let mut all = Box::new(Lengths([[0; 16]; 256]));
+        for i in 0..256 {
+            for (k, &t) in LANE.iter().enumerate() {
+                all.0[i][k] = len[HUFF_SELECT[t as usize][0] as usize][i] as u8;
+            }
+            all.0[i][13] = len[14][i] as u8;
+            all.0[i][14] = len[15][i] as u8;
+            all.0[i][15] = (i & 15 == 15) as u8 + (i >> 4 == 15) as u8;
+        }
         let mut quad = [[0; 256]; 2];
         for t in 0..2 {
             for i in 0..256 {
@@ -94,7 +123,7 @@ impl Codes {
                 quad[t][i] = c | l << 24;
             }
         }
-        Codes { pair, cost, quad }
+        Codes { pair, cost, all, quad }
     }
 }
 
@@ -145,8 +174,8 @@ pub struct Encoder {
     #[cfg(test)]
     used: Vec<(Bands<i32>, u8)>,
     subbands: usize,
-    /// by half of the big values: regions in the side information, ends of the first two in pairs
-    split: Vec<([u32; 2], [usize; 2])>,
+    /// where the bands end, in pairs
+    edge: [usize; 22],
     lines: Box<[[f32; 576]; LANES]>,
     x34: Box<[[f32; 576]; LANES]>, // |x|^(3/4)
     /// the same two for the middle and side of a frame
@@ -173,19 +202,12 @@ impl Encoder {
         let rate = [44100, 48000, 32000].iter().position(|&r| r == hz)?;
         let mut band = BAND_LONG[rate].map(|w| w as usize);
         for i in 1..22 { band[i] += band[i - 1]; }
-        // a third of the bands in each region
-        let split = (0..=288).map(|pairs| {
-            let n = band.iter().position(|&e| e >= 2 * pairs).unwrap() + 1;
-            let r = [(n / 3).clamp(1, 16), (n / 3).clamp(1, 8)];
-            let end = [band[r[0] - 1] / 2, band[(r[0] + r[1] - 1).min(21)] / 2];
-            ([r[0] as u32 - 1, r[1] as u32 - 1], end.map(|e| e.min(pairs)))
-        }).collect();
         Some(Encoder {
             codes: Codes::new(), rate, hz, gain, finest: FINEST,
             shaper: Shaper::new(rate, tuning),
             #[cfg(test)]
             used: vec![],
-            subbands, split,
+            subbands, edge: band.map(|e| e / 2),
             lines: Box::new([[0.0; 576]; LANES]), x34: Box::new([[0.0; 576]; LANES]),
             ms: Box::new([[0.0; 576]; 4]), ms34: Box::new([[0.0; 576]; 4]), stereo: None, in_ms: 0, in_short: 0, pcm: Box::new([[0.0; 576]; LANES]),
             q: Quantised { pair: [0; 288], value: [0; 576], nonzero: 0, big: 0 },
@@ -325,7 +347,7 @@ impl Encoder {
                         };
                         share[i & 1] = same;
                         let head = unsafe { put_factors(f, same, &mut w) };
-                        *side = unsafe { huffman(&self.codes, &self.split, kind[i / 2] != 0, &self.q, &mut w) };
+                        *side = unsafe { huffman(&self.codes, &self.edge, kind[i / 2] != 0, &self.q, &mut w) };
                         side.bits += head;
                         side.gain = (f.gain + more).min(255) as u32;
                         (side.kind, side.sub) = (kind[i / 2], f.sub);
@@ -541,13 +563,172 @@ unsafe fn quantise(x: &[f32; 576], x34: &[f32; 576], lines: &Spread, inv: &PerBa
     }
 }
 
+/// Linbits of the first table from 16, and from 24, that has at least as many, and its number.
+static LINBITS: [[[u8; 2]; 14]; 2] = {
+    let mut m = [[[0; 2]; 14]; 2];
+    let mut i = 0;
+    while i < 28 {
+        let mut t = 16 + 8 * (i / 14);
+        while (HUFF_SELECT[t][1] as usize) < i % 14 { t += 1; }
+        m[i / 14][i % 14] = [HUFF_SELECT[t][1] as u8, t as u8];
+        i += 1;
+    }
+    m
+};
+
+static KEEP: [u16; 16] = [!0, !0, !0, !0, !0, !0, !0, !0, 0, 0, 0, 0, 0, 0, 0, 0];
+
+/// Nearly the cheapest cut of the first `pairs` pairs in 3 regions, which end with a band: the counts for
+/// the side information, the ends of the first two in pairs, and the tables. `edge`: where the
+/// bands end. The sound does not depend on it.
+///
+/// # Safety
+/// `pairs` must be at most 288, and `edge` rise by 2 at least, to 288.
+#[inline(never)]
+unsafe fn cut(c: &Codes, edge: &[usize; 22], q: &Quantised, pairs: usize) -> ([u32; 2], [usize; 2], [u32; 3]) {
+    unsafe {
+        // sums over the bands so far of the lengths with each table
+        let mut sum = [_mm256_setzero_si256(); 23];
+        let mut top = [0u16; 24];
+        // of the lengths with the best table of each band: no cut can do better
+        let mut least = [0u16; 32];
+        // the smallest of the tables that can code `top`, up to 15
+        let fit = |d: __m256i, top: u16| {
+            let d = _mm256_or_si256(d, _mm256_loadu_si256(UNFIT.get_unchecked(top as usize).as_ptr().cast()));
+            let m = _mm_min_epu16(_mm256_castsi256_si128(d), _mm256_extracti128_si256::<1>(d));
+            _mm_cvtsi128_si32(_mm_minpos_epu16(m)) as u32 & 0xffff
+        };
+        let large = |d: __m256i, top: u16| {
+            let d: [u16; 16] = std::mem::transmute(d);
+            let need = 16 - (top - 15).leading_zeros() as usize;
+            let [a, b] = [0, 1].map(|k| (d[13 + k] as u32 + d[15] as u32 * LINBITS[k][need][0] as u32, LINBITS[k][need][1] as u32));
+            if a.0 <= b.0 { a } else { b }
+        };
+        let (mut n, mut from) = (0, 0);
+        let mut s = sum[0];
+        while from < pairs {
+            let end = *edge.get_unchecked(n);
+            // The values from `pairs` on are 0 or 1, less than those before, so the whole band can
+            // be looked at; its last vector overlaps the one before.
+            let v = q.value.as_ptr();
+            let (first, last) = (2 * from, 2 * end);
+            let mut m = if last - first < 8 {
+                _mm_max_epu16(_mm_loadl_epi64(v.add(first).cast()), _mm_loadl_epi64(v.add(last - 4).cast()))
+            } else {
+                _mm_loadu_si128(v.add(last - 8).cast())
+            };
+            let mut i = first;
+            while i + 8 < last {
+                m = _mm_max_epu16(m, _mm_loadu_si128(v.add(i).cast()));
+                i += 8;
+            }
+            let t = !_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(m, _mm_set1_epi8(-1)))) as u16;
+            let to = end.min(pairs);
+            let old = s;
+            for &i in q.pair.get_unchecked(from..to) {
+                s = _mm256_add_epi16(s, _mm256_cvtepu8_epi16(_mm_load_si128(c.all.0.as_ptr().add(i as usize & 255).cast())));
+            }
+            let d = _mm256_sub_epi16(s, old);
+            *top.get_unchecked_mut(n) = t;
+            let l = if t == 0 { 0 } else if t > 15 { large(d, t).0 } else { fit(d, t) };
+            *least.get_unchecked_mut(n + 1) = *least.get_unchecked(n) + l as u16;
+            n += 1;
+            *sum.get_unchecked_mut(n) = s;
+            from = end;
+        }
+        let bits = |a: usize, b: usize, top: u16| -> u32 {
+            let d = _mm256_sub_epi16(*sum.get_unchecked(b), *sum.get_unchecked(a));
+            if top == 0 { 0 } else if top > 15 { large(d, top).0 } else { fit(d, top) }
+        };
+        // from each band to the end, and no less than any cost past it
+        let mut last = [0xffffu16; 32];
+        last[n] = 0;
+        let mut tops = [0u16; 23];
+        for a in (0..n).rev() {
+            tops[a] = tops[a + 1].max(top[a]);
+            last[a] = bits(a, n, tops[a]) as u16;
+        }
+        // the largest value of up to 8 bands from a
+        let most = |a: usize, n: usize| {
+            let keep = _mm_loadu_si128(KEEP.as_ptr().add(8 - n).cast());
+            let v = _mm_and_si128(_mm_loadu_si128(top.as_ptr().add(a).cast()), keep);
+            !_mm_cvtsi128_si32(_mm_minpos_epu16(_mm_xor_si128(v, _mm_set1_epi8(-1)))) as u16
+        };
+        let mut best = (u32::MAX, 1, 1);
+        let mut first = 0;
+        for a in 1..=n.clamp(1, 16) {
+            first = first.max(top[a - 1]);
+            let head = bits(0, a, first);
+            if a >= n {
+                if head < best.0 { best = (head, a, 1); }
+                break;
+            }
+            // Of the next 8 ends for the second region, only the most promising is counted: the
+            // one where no choice of tables could cost less. Then all 8 for the best start: this finds
+            // nearly all that there is to gain.
+            let low = _mm_adds_epu16(_mm_loadu_si128(last.as_ptr().add(a + 1).cast()), _mm_loadu_si128(least.as_ptr().add(a + 1).cast()));
+            let m = _mm_cvtsi128_si32(_mm_minpos_epu16(low)) as u32;
+            if head + (m & 0xffff) >= best.0.saturating_add(least[a] as u32) { continue; }
+            let k = (m >> 16) as usize + 1;
+            let all = head + last[a + k] as u32 + bits(a, a + k, most(a, k));
+            if all < best.0 { best = (all, a, k); }
+        }
+        let a = best.1;
+        if a < n {
+            let head = best.0 - last[a + best.2] as u32 - bits(a, a + best.2, most(a, best.2));
+            let mut t = 0;
+            for k in 1..=8.min(n - a) {
+                t = t.max(top[a + k - 1]);
+                let all = head + last[a + k] as u32 + bits(a, a + k, t);
+                if all < best.0 { best = (all, a, k); }
+            }
+        }
+        let (_, a, b) = best;
+        let (ea, eb) = (a.min(n), (a + b).min(n));
+        let table = [(0, ea), (ea, eb), (eb, n)].map(|(from, to)| {
+            let top = top[from..to].iter().copied().fold(0, u16::max);
+            let d = _mm256_sub_epi16(sum[to], sum[from]);
+            if top == 0 { return 0; }
+            if top > 15 { return large(d, top).1; }
+            let d: [u16; 16] = std::mem::transmute(_mm256_or_si256(d, _mm256_loadu_si256(UNFIT[top as usize].as_ptr().cast())));
+            LANE[(0..13).min_by_key(|&k| d[k]).unwrap()] as u32
+        });
+        ([a as u32 - 1, b as u32 - 1], [edge[a - 1], edge[(a + b - 1).min(21)]].map(|e| e.min(pairs)), table)
+    }
+}
+
+/// The cheapest tables for two regions.
+fn tables_for(c: &Codes, q: &Quantised, end: [usize; 2]) -> [u32; 3] {
+    let mut tables = [0; 3];
+    let mut from = 0;
+    for (r, to) in end.into_iter().enumerate() {
+        let p = &q.pair[from..to];
+        let top = q.value[2 * from..2 * to].iter().copied().fold(0, u16::max) as u32;
+        from = to;
+        if top == 0 { continue; }
+        let row = if top > 15 { 7 } else { ROW[top as usize] as usize };
+        let cost: u64 = p.iter().map(|&i| c.cost[row][i as usize & 255]).sum();
+        let field = |k: u32| (cost >> (16 * k) & 0xffff) as u32;
+        tables[r] = if top <= 15 {
+            let best = (0..3).min_by_key(|&k| field(k)).unwrap();
+            CANDIDATES[row][best as usize] as u32
+        } else {
+            let need = |t: &usize| 1 << HUFF_SELECT[*t][1] > top - 15;
+            let (a, b) = ((16..24).find(need).unwrap(), (24..32).find(need).unwrap());
+            let all = |t: usize, k: u32| field(k) + field(3) * HUFF_SELECT[t][1] as u32;
+            if all(a, 0) <= all(b, 1) { a as u32 } else { b as u32 }
+        };
+    }
+    tables
+}
+
 /// Picks the tables and writes the codes of one granule and channel. `switched`: a short block, or
 /// one before or after.
 ///
 /// # Safety
 /// `w` must have room for 3600 bytes.
 #[inline(never)]
-unsafe fn huffman(c: &Codes, split: &[([u32; 2], [usize; 2])], switched: bool, q: &Quantised, w: &mut Writer) -> Side {
+unsafe fn huffman(c: &Codes, edge: &[usize; 22], switched: bool, q: &Quantised, w: &mut Writer) -> Side {
     let start = (w.p as usize, w.n);
     // quads that would go past the last line are not possible
     let mut quads = (q.nonzero - q.big).div_ceil(4);
@@ -557,26 +738,18 @@ unsafe fn huffman(c: &Codes, split: &[([u32; 2], [usize; 2])], switched: bool, q
         quads -= 1;
     }
     // the regions are fixed, and only 2, next to short blocks too
-    let (region, end) = if switched { ([0; 2], [pairs.min(18), pairs]) } else { split[pairs] };
+    let (region, end, tables) = if switched {
+        ([0; 2], [pairs.min(18), pairs], tables_for(c, q, [pairs.min(18), pairs]))
+    } else {
+        unsafe { cut(c, edge, q, pairs) }
+    };
     let mut side = Side { big: pairs as u32, region, ..Side::default() };
     let mut from = 0;
     for (r, to) in [end[0], end[1], pairs].into_iter().enumerate() {
         let p = &q.pair[from..to];
-        let top = q.value[2 * from..2 * to].iter().copied().fold(0, u16::max) as u32;
         from = to;
-        if top == 0 { continue; }
-        let row = if top > 15 { 7 } else { ROW[top as usize] as usize };
-        let cost: u64 = p.iter().map(|&i| c.cost[row][i as usize & 255]).sum();
-        let field = |k: u32| (cost >> (16 * k) & 0xffff) as u32;
-        let table = if top <= 15 {
-            let best = (0..3).min_by_key(|&k| field(k)).unwrap();
-            CANDIDATES[row][best as usize] as usize
-        } else {
-            let need = |t: &usize| 1 << HUFF_SELECT[*t][1] > top - 15;
-            let (a, b) = ((16..24).find(need).unwrap(), (24..32).find(need).unwrap());
-            let all = |t: usize, k: u32| field(k) + field(3) * HUFF_SELECT[t][1] as u32;
-            if all(a, 0) <= all(b, 1) { a } else { b }
-        };
+        let table = tables[r] as usize;
+        if table == 0 { continue; }
         side.table[r] = table as u32;
         let [k, lin] = HUFF_SELECT[table].map(|v| v as u32);
         let codes = &c.pair[k as usize & 15];

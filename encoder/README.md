@@ -137,6 +137,16 @@ of them that was not used for tuning:
 2,710 times realtime against 2,800, with 2.3% of the granules short. In a blind test of 3 passages chosen
 for this pre-echo, before it was fixed, the listener did not hear it.
 
+## Huffman regions
+
+The large values of a granule are cut in 3 regions, each with its own code table. They used to be equal
+thirds of the bands. `cut` in `src/encode.rs` now looks for the cheapest cut: it adds up, band by band, what
+each of 13 tables and the two with linbits would take, 16 sums in one vector, so any region costs a
+subtraction and a minimum. For each end of the first region it counts the most promising end of the second,
+then all 8 for the best one. Files are 1.3 to 1.6% smaller at 125 to 137 kbit/s, 0.9 to 1.0% at 92 to 96, and decode to the
+same samples. Counting every cut gives 1.4 to 1.7% and 1.0 to 1.2%. It costs 9% of the speed: 2,450 times realtime
+against 2,680.
+
 ## Why the step follows the level
 
 With a fixed step, loud music took the bits that quiet passages needed. In a blind test of 6 passages of
