@@ -9,6 +9,8 @@ pub mod encode;
 pub mod quant;
 #[cfg(all(target_arch = "x86_64", not(feature = "sse2")))]
 pub mod shape;
+#[cfg(all(target_arch = "x86_64", not(feature = "sse2")))]
+pub mod attack;
 #[allow(dead_code)]
 #[path = "../../decoder/src/dsp.rs"]
 pub mod dsp;

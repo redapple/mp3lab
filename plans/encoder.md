@@ -1,6 +1,6 @@
 # A fast MP3 encoder
 
-State on 1 January 2027: `encoder/` makes valid files at about 2,800 times realtime on one core of a cloud
+State on 1 January 2027: `encoder/` makes valid files at about 2,700 times realtime on one core of a cloud
 Xeon, where Helix 5.2.4 (gcc -O3) makes 560. What it does and the measurements are in
 [its README](../encoder/README.md).
 
@@ -32,7 +32,13 @@ Means over the same six passages, whole song at the bitrate shown:
 
 That was before noise shaping by frequency. With it, the scores are above Helix's at 130 kbit/s, and mixed at
 98: higher on 2f, slightly lower on Zimtohrli, where quiet passages (1:44 of the song) are the weakest. See
-[the README](../encoder/README.md). A blind test of this version has still to be done.
+[the README](../encoder/README.md). 
+
+Third blind test, noise shaping with long blocks only, 6 passages of two songs chosen where the encoder should
+struggle, 3 at 130 and 3 at 98 kbit/s: Helix 2, no difference 4. The listener called the 2 "really minor".
+Both are in the same song, and in both the encoder's noise below 300 Hz is 7 to 9 dB over Helix's, and 2 to 5
+dB from 300 to 2000 Hz. 2f scored the encoder higher in both. So the tilt, which was tuned with 2f, may take too much from the
+low bands: to be tried by ear.
 
 An earlier noise-to-mask model of our own, also used to tune the
 encoder, had put it about level: do not use that one.
@@ -48,7 +54,7 @@ deciding. ViSQOL's absolute values are odd: 2.6 for Helix at 130 kbit/s in one p
 
 1. **Blind test at about 96 kbit/s**, with other music too.
 2. **Noise by frequency:** done, by direct formula. To be confirmed by ear.
-3. **Short blocks** for attacks. The transforms have them, the encoder does not use them yet.
+3. **Short blocks** for attacks: done. Next, less noise in the low bands (see the third blind test).
 4. **Better choices with the time left:** rate-distortion optimised quantisation (trellis).
 5. Times on the i7-1370P and the Ryzen. The noise loop of `quant.rs` uses gathers, which may be slow there.
 6. NEON and SSE2. The transforms are written for them but were not tried; the rest is AVX2 only.

@@ -4,8 +4,9 @@
   start, short, stop and mixed blocks.
 - `quant.rs` (AVX2 only): the inner loops of a bit-allocation search, x^(3/4) and the error left by a
   step size. The minimal encoder does not use the latter yet.
-- `encode.rs` (AVX2 only): the smallest complete encoder. MPEG-1 stereo, long blocks, M/S
-  stereo by frame, and a bit reservoir.
+- `encode.rs` (AVX2 only): the smallest complete encoder. MPEG-1 stereo, short blocks
+  for attacks, M/S stereo by frame, and a bit reservoir.
+- `attack.rs` (AVX2 only): finds the attacks, on the 16-bit samples of both channels at once.
 - `shape.rs` (AVX2 only): the step of each scale factor band, from the levels of the bands.
 
 It uses the decoder's vector layer, short DCTs and tables from `../decoder/src`.
@@ -115,6 +116,26 @@ settled with some of these. Nobody has listened yet.
 It costs 6% of the speed: 2,800 times realtime against 2,980, at 134 and 128 kbit/s, same Xeon. The first version cost twice that; what helped was summing the bands without loops, computing steps
 with a vector exponential instead of a table, and giving lines their band's step with one permutation in
 the quantiser.
+
+## Short blocks
+
+A granule takes short blocks when the sum of |x[i] - 2 x[i-1] + x[i-2]| over 2.2 ms rises by a factor of 4.
+The samples are searched 128 ahead of the granule: without that, an attack in its first 3 ms got its short
+blocks a granule too late. Each of the 3 windows has its own levels and steps, limited in how fast they rise
+from one to the next, and steps are 4.5 dB finer than in long blocks.
+
+Noise over 1.5 kHz in the 12 ms before sharp attacks, against the music there, in the half of a song with 84
+of them that was not used for tuning:
+
+| | Median, 130 kbit/s | Over 6 dB worse than Helix | Median, 98 kbit/s | Over 6 dB worse |
+|---|--:|--:|--:|--:|
+| Long blocks only | -9.6 dB | 57% | -6.3 dB | 52% |
+| Short blocks | -13.7 dB | 6% | -10.6 dB | 8% |
+| Helix | -16.4 dB | | -12.8 dB | |
+
+2f and Zimtohrli move by less than 1 point and 0.02: they average over seconds. The cost is 3% of the speed,
+2,710 times realtime against 2,800, with 2.3% of the granules short. In a blind test of 3 passages chosen
+for this pre-echo, before it was fixed, the listener did not hear it.
 
 ## Why the step follows the level
 

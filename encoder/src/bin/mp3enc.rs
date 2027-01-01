@@ -1,5 +1,5 @@
 //! mp3enc in.wav out.mp3 [gain] [subbands] [--times] [--lr | --ms]: 16-bit stereo WAV only. A larger gain is a
-//! coarser step: smaller file, more noise. TUNE=follow,shape,tilt,smooth,floor,attack
+//! coarser step: smaller file, more noise. TUNE=follow,shape,tilt,smooth,floor,attack,jump,short,before,rise
 //! in the environment changes the noise shaping.
 use mp3lab_enc::{encode::Encoder, shape::Tuning};
 
@@ -28,7 +28,7 @@ fn main() {
     let mut u = Tuning::DEFAULT;
     if let Ok(v) = std::env::var("TUNE") {
         let v: Vec<f32> = v.split(',').map(|v| v.parse().unwrap()).collect();
-        u = Tuning { follow: v[0], shape: v[1], tilt: v[2], smooth: v[3], floor: v[4], attack: v[5] };
+        u = Tuning { follow: v[0], shape: v[1], tilt: v[2], smooth: v[3], floor: v[4], attack: v[5], jump: v[6], short: v[7], before: v[8], rise: v[9] };
     }
     let mut e = Encoder::new(hz, args.get(3).and_then(|a| a.parse().ok()).unwrap_or(170.0), num(4, 32).clamp(1, 32), u).expect("44.1, 48 or 32 kHz only");
     e.stereo = args.iter().find_map(|a| match &a[..] { "--ms" => Some(true), "--lr" => Some(false), _ => None });
@@ -36,9 +36,9 @@ fn main() {
     let out = if times { e.encode::<true>(pcm) } else { e.encode::<false>(pcm) };
     let t = t.elapsed().as_secs_f64();
     let sec = pcm.len() as f64 / 2.0 / hz as f64;
-    eprintln!("{:.0} kbit/s, {:.2} ms, {:.0} x, {:.1}% padding, {:.0}% M/S, {} frames requantised",
+    eprintln!("{:.0} kbit/s, {:.2} ms, {:.0} x, {:.1}% padding, {:.0}% M/S, {:.1}% short, {} frames requantised",
         out.len() as f64 * 8e-3 / sec, t * 1e3, sec / t, 100.0 * e.padding as f64 / out.len() as f64,
-        100.0 * e.in_ms as f64 / (sec * hz as f64 / 1152.0), e.coarser);
+        100.0 * e.in_ms as f64 / (sec * hz as f64 / 1152.0), 50.0 * e.in_short as f64 / (sec * hz as f64 / 1152.0), e.coarser);
     if times { eprintln!("{:.4?}", e.times); }
     std::fs::write(&args[2], out).expect("cannot write the output");
 }
