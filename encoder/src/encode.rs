@@ -1,11 +1,12 @@
-//! A minimal encoder: MPEG-1 stereo, long blocks, no scale factors. Each granule and channel has one
-//! step size for all lines, which follows its level. A frame is coded as left and right or as
+//! A minimal encoder: MPEG-1 stereo, long blocks. The step of each scale factor band follows
+//! the levels of the bands (see `shape`). A frame is coded as left and right or as
 //! middle and side, whichever should be smaller, and takes the smallest bitrate that it fits in
 //! with what the frames before it have left.
 
 use crate::analysis::Analysis;
 use crate::dsp::{Block, LANES};
-use crate::quant::{QMAX, ROUND, Step};
+use crate::quant::{QMAX, ROUND};
+use crate::shape::{Bands, Factors, PerBand, Shaper, Spread, Tuning, Wanted, inverse, inverse34};
 use crate::tables::*;
 use std::arch::x86_64::*;
 use std::array::from_fn;
@@ -18,12 +19,6 @@ const HEAD: usize = 4 + 32;
 /// is what decoders are sure to hold, a frame of 320 kbit/s at 32 kHz.
 const RESERVOIR: usize = 511;
 const SPAN: usize = 1440;
-/// How much the step follows the level: 0 not at all, 1 entirely. This, and the measure of the
-/// level, gave the least noise above a crude masking threshold on 8 tracks at 125 to 130 kbit/s.
-const FOLLOW: f32 = 0.9;
-/// The step rises by no more than this over what the granule before asked for, in doublings of the
-/// level: with long blocks, the noise of an attack is heard before it.
-const ATTACK: f32 = 1.0;
 /// Level, as a power of 2, at which the step is the one asked for.
 const REFERENCE: f32 = -10.0;
 /// Smallest global_gain chosen: finer than 16-bit samples need.
@@ -131,7 +126,7 @@ struct Quantised {
 
 /// What the side information says of a granule and channel, apart from the gain.
 #[derive(Clone, Copy, Default)]
-struct Side { bits: u32, gain: u32, big: u32, table: [u32; 3], region: [u32; 2], quads: u32 }
+struct Side { compress: u32, pre: bool, scale: bool, bits: u32, gain: u32, big: u32, table: [u32; 3], region: [u32; 2], quads: u32 }
 
 /// Seconds spent in each part, filled by `Encoder::encode::<true>`.
 #[derive(Default, Debug, Clone, Copy)]
@@ -143,9 +138,9 @@ pub struct Encoder {
     hz: usize,
     gain: f32,
     finest: i32,
-    /// level of the last granule of each channel
-    before: [f32; 2],
-    steps: Vec<Step>, // by global_gain
+    shaper: Shaper,
+    #[cfg(test)]
+    used: Vec<Bands<i32>>,
     subbands: usize,
     /// by half of the big values: regions in the side information, ends of the first two in pairs
     split: Vec<([u32; 2], [usize; 2])>,
@@ -169,7 +164,7 @@ pub struct Encoder {
 impl Encoder {
     /// `gain` is the global_gain of a granule of middling level: the step is 2^((gain - 210) / 4),
     /// for samples within -1 to 1.
-    pub fn new(hz: usize, gain: f32, subbands: usize) -> Option<Encoder> {
+    pub fn new(hz: usize, gain: f32, subbands: usize, tuning: Tuning) -> Option<Encoder> {
         let rate = [44100, 48000, 32000].iter().position(|&r| r == hz)?;
         let mut band = BAND_LONG[rate].map(|w| w as usize);
         for i in 1..22 { band[i] += band[i - 1]; }
@@ -181,8 +176,10 @@ impl Encoder {
             ([r[0] as u32 - 1, r[1] as u32 - 1], end.map(|e| e.min(pairs)))
         }).collect();
         Some(Encoder {
-            codes: Codes::new(), rate, hz, gain, finest: FINEST, before: [REFERENCE; 2],
-            steps: (0..256).map(|g| Step::new(g - 210)).collect(),
+            codes: Codes::new(), rate, hz, gain, finest: FINEST,
+            shaper: Shaper::new(rate, tuning),
+            #[cfg(test)]
+            used: vec![],
             subbands, split,
             lines: Box::new([[0.0; 576]; LANES]), x34: Box::new([[0.0; 576]; LANES]),
             ms: Box::new([[0.0; 576]; 4]), ms34: Box::new([[0.0; 576]; 4]), stereo: None, in_ms: 0, pcm: Box::new([[0.0; 576]; LANES]),
@@ -236,26 +233,30 @@ impl Encoder {
             for f in 0..(LANES / 4).min(frames - g * (LANES / 4)) {
                 let start = data.len();
                 data.reserve(4 * 3600 + 8 + SPAN);
-                let gains: [i32; 4] = from_fn(|i| {
+                let wanted: [Wanted; 4] = from_fn(|i| {
                     let l = 4 * f + i;
                     // SAFETY: built for AVX2.
-                    let mean = unsafe { pow34(&self.lines[l], &mut self.x34[l]) } / 576.0;
-                    let level = mean.max(1e-9).log2() / 0.75;
-                    let used = level.min(self.before[i & 1] + ATTACK);
-                    self.before[i & 1] = level;
-                    ((self.gain + 4.0 * FOLLOW * (used - REFERENCE)) as i32).clamp(self.finest, 255)
+                    unsafe { pow34(&self.lines[l], &mut self.x34[l]) };
+                    self.shaper.want(&self.x34[l], i & 1, self.gain, REFERENCE)
                 });
                 // The same step for the middle and side gives the same noise in left and right.
                 // Where those ask for two steps, both take the smaller one.
-                let both: [i32; 4] = from_fn(|i| gains[i].min(gains[i ^ 1]));
+                let both: [Wanted; 2] = from_fn(|g| {
+                    let (l, r) = (&wanted[2 * g], &wanted[2 * g + 1]);
+                    Wanted {
+                        gain: Bands(from_fn(|b| l.gain.0[b].min(r.gain.0[b]))),
+                        // (2 max / sqrt 2)^(3/4) at most
+                        peak: Bands(from_fn(|b| l.peak.0[b].max(r.peak.0[b]) + 0.375)),
+                    }
+                });
                 let (x, x34) = (&self.lines[4 * f..4 * f + 4], &self.x34[4 * f..4 * f + 4]);
                 let use_ms = self.stereo != Some(false) && {
                     let mut gain = 0.0;
                     for c in [0, 2] {
                         let [m, s] = &mut self.ms[c..c + 2] else { unreachable!() };
-                        let step = |g: i32| self.steps[g as usize].size;
+                        let inv = [&wanted[c], &wanted[c + 1], &both[c / 2]].map(|w| inverse(&w.gain));
                         // SAFETY: built for AVX2.
-                        gain += unsafe { mid_side(&x[c], &x[c + 1], m, s, [step(gains[c]), step(gains[c + 1]), step(both[c])]) };
+                        gain += unsafe { mid_side(&x[c], &x[c + 1], m, s, &self.shaper.lines, &inv) };
                     }
                     self.stereo == Some(true) || gain > 0.0
                 };
@@ -263,27 +264,48 @@ impl Encoder {
                     // SAFETY: built for AVX2.
                     for i in 0..4 { unsafe { pow34(&self.ms[i], &mut self.ms34[i]) }; }
                 }
-                let (x, x34, gains) = if use_ms { (&self.ms[..], &self.ms34[..], both) } else { (x, x34, gains) };
+                let (x, x34) = if use_ms { (&self.ms[..], &self.ms34[..]) } else { (x, x34) };
+                let factors: [Factors; 4] = if use_ms {
+                    let f = both.each_ref().map(|w| self.shaper.factors(w, self.finest));
+                    [f[0], f[0], f[1], f[1]]
+                } else {
+                    wanted.each_ref().map(|w| self.shaper.factors(w, self.finest))
+                };
                 self.in_ms += use_ms as usize;
                 lap(&mut self.times.quantise);
                 let room = |b: usize| left.min(SPAN - size(b)) + size(b) - HEAD;
                 let mut more = 0;
+                let mut share = [[false; 4]; 2];
                 let (side, bytes) = loop {
                     let mut side = [Side::default(); 4];
                     // SAFETY: a granule and channel take less than 3600 bytes: 576 lines of at most
                     // 19 / 2 + 1 + 13 bits, and there are 4.
                     let mut w = Writer { p: unsafe { data.as_mut_ptr().add(start) }, acc: 0, n: 0 };
                     for (i, side) in side.iter_mut().enumerate() {
-                        let gain = (gains[i] + more).min(255);
-                        unsafe { quantise(&x[i], &x34[i], self.steps[gain as usize], &mut self.q) };
+                        let f = &factors[i];
+                        let gains = f.gains(more);
+                        unsafe { quantise(&x[i], &x34[i], &self.shaper.lines, &inverse34(&gains), &mut self.q) };
                         lap(&mut self.times.quantise);
+                        let same = if i < 2 { [false; 4] } else {
+                            GROUPS.map(|(a, b)| factors[i - 2].sf[a..b] == f.sf[a..b])
+                        };
+                        share[i & 1] = same;
+                        let head = unsafe { put_factors(f, same, &mut w) };
                         *side = unsafe { huffman(&self.codes, &self.split, &self.q, &mut w) };
-                        side.gain = gain as u32;
+                        side.bits += head;
+                        side.gain = (f.gain + more).min(255) as u32;
+                        (side.compress, side.pre, side.scale) = (f.compress as u32, f.pre, f.scale);
                         lap(&mut self.times.huffman);
                     }
                     let bytes = w.p as usize - (data.as_ptr() as usize + start) + (w.n > 0) as usize;
                     let fits = bytes <= room(14) && side.iter().all(|s| s.bits as usize <= MAX_PART);
-                    if fits { break (side, bytes); }
+                    if fits {
+                        #[cfg(test)]
+                        for f in &factors {
+                            self.used.push(f.gains(more));
+                        }
+                        break (side, bytes);
+                    }
                     more += 2;
                     self.coarser += 1;
                 };
@@ -306,7 +328,7 @@ impl Encoder {
                     std::ptr::write_bytes(p.add(skip + bytes), 0, fill);
                     data.set_len(start + skip + bytes + fill);
                 }
-                heads.push((header(b, rate, use_ms, back as u32, &side), size(b)));
+                heads.push((header(b, rate, use_ms, back as u32, share, &side), size(b)));
             }
             lap(&mut self.times.huffman);
         }
@@ -317,7 +339,7 @@ impl Encoder {
         let info = size(5);
         let total = info + heads.iter().map(|h| h.1).sum::<usize>();
         let mut out = Vec::with_capacity(total);
-        out.extend_from_slice(&header(5, rate, false, 0, &[Side::default(); 4]));
+        out.extend_from_slice(&header(5, rate, false, 0, [[false; 4]; 2], &[Side::default(); 4]));
         out.extend_from_slice(b"Xing");
         for v in [3, frames as u32, total as u32] {
             out.extend_from_slice(&v.to_be_bytes());
@@ -335,25 +357,46 @@ impl Encoder {
     }
 }
 
+/// Scale factor bands that the second granule can take from the first.
+const GROUPS: [(usize, usize); 4] = [(0, 6), (6, 11), (11, 16), (16, 21)];
+
+/// Writes the scale factors, apart from the `same` groups. Returns the number of bits.
+///
+/// # Safety
+/// `w` must have room for 16 bytes.
+#[inline(always)]
+unsafe fn put_factors(f: &Factors, same: [bool; 4], w: &mut Writer) -> u32 {
+    let mut bits = 0;
+    for (k, (a, b)) in GROUPS.into_iter().enumerate() {
+        let len = SLEN[k / 2][f.compress as usize] as u32;
+        if same[k] || len == 0 { continue; }
+        for &v in &f.sf[a..b] { w.put(v as u32, len); }
+        bits += len * (b - a) as u32;
+        unsafe { w.flush() };
+    }
+    bits
+}
+
 /// `back`: how many bytes before this frame its data starts.
-fn header(bitrate: usize, rate: usize, ms: bool, back: u32, side: &[Side; 4]) -> [u8; HEAD] {
+fn header(bitrate: usize, rate: usize, ms: bool, back: u32, share: [[bool; 4]; 2], side: &[Side; 4]) -> [u8; HEAD] {
     let mut h = [0u8; HEAD + 8];
     // MPEG-1 Layer III, no CRC; joint stereo, original
     h[..4].copy_from_slice(&[0xff, 0xfb, (bitrate << 4 | rate << 2) as u8, 0x44 | (ms as u8) << 5]);
     let mut w = Writer { p: h[4..].as_mut_ptr(), acc: 0, n: 0 };
     w.put(back, 9);
-    w.put(0, 3 + 8); // private bits, scfsi
+    w.put(0, 3); // private bits
+    for s in share.as_flattened() { w.put(*s as u32, 1); }
     for s in side {
         w.put(s.bits, 12);
         w.put(s.big, 9);
         w.put(s.gain, 8);
-        w.put(0, 4 + 1); // scalefac_compress: none are sent; normal window
+        w.put(s.compress << 1, 4 + 1); // normal window
         // SAFETY: 32 bytes are written in all, and 8 more are there.
         unsafe { w.flush() };
         s.table.iter().for_each(|&t| w.put(t, 5));
         w.put(s.region[0], 4);
         w.put(s.region[1], 3);
-        w.put(s.quads, 3); // no preflag, scalefac_scale 0
+        w.put((s.pre as u32) << 2 | (s.scale as u32) << 1 | s.quads, 3);
         unsafe { w.flush() };
     }
     h[..HEAD].try_into().unwrap()
@@ -373,30 +416,24 @@ unsafe fn deinterleave(s: &[i16], l: &mut [f32; 576], r: &mut [f32; 576]) {
     }
 }
 
-/// y = |x|^(3/4), and its sum.
+/// y = |x|^(3/4)
 #[inline(never)]
-unsafe fn pow34(x: &[f32; 576], y: &mut [f32; 576]) -> f32 {
+unsafe fn pow34(x: &[f32; 576], y: &mut [f32; 576]) {
     unsafe {
-        let mut sum = [_mm256_setzero_ps(); 4];
         for i in (0..576).step_by(8) {
             let a = _mm256_andnot_ps(_mm256_set1_ps(-0.0), _mm256_loadu_ps(x.as_ptr().add(i)));
-            let a = _mm256_sqrt_ps(_mm256_mul_ps(a, _mm256_sqrt_ps(a)));
-            _mm256_storeu_ps(y.as_mut_ptr().add(i), a);
-            sum[i / 8 % 4] = _mm256_add_ps(sum[i / 8 % 4], a);
+            _mm256_storeu_ps(y.as_mut_ptr().add(i), _mm256_sqrt_ps(_mm256_mul_ps(a, _mm256_sqrt_ps(a))));
         }
-        let s = _mm256_add_ps(_mm256_add_ps(sum[0], sum[1]), _mm256_add_ps(sum[2], sum[3]));
-        std::mem::transmute::<__m256, [f32; 8]>(s).iter().sum()
     }
 }
 
 /// m = (l + r) / sqrt 2, s = (l - r) / sqrt 2. Returns roughly how much they save, for steps of
-/// `size` (left, right, and both of middle and side): the difference between the sums of
+/// 1 / `inv` (left, right, and both of middle and side): the difference between the sums of
 /// log2(1 + |line| / step), which grows as the number of bits does.
 #[inline(never)]
-unsafe fn mid_side(l: &[f32; 576], r: &[f32; 576], m: &mut [f32; 576], s: &mut [f32; 576], size: [f32; 3]) -> f32 {
+unsafe fn mid_side(l: &[f32; 576], r: &[f32; 576], m: &mut [f32; 576], s: &mut [f32; 576], lines: &Spread, inv: &[PerBand; 3]) -> f32 {
     unsafe {
         let k = _mm256_set1_ps(std::f32::consts::FRAC_1_SQRT_2);
-        let [il, ir, ims] = size.map(|s| _mm256_set1_ps(1.0 / s));
         let (one, minus) = (_mm256_set1_ps(1.0), _mm256_set1_ps(-0.0));
         // A float's bits are its logarithm, with a straight line between powers of 2. 16 bits of
         // fraction are dropped: 72 values of up to 2^12 fit in a lane.
@@ -409,6 +446,7 @@ unsafe fn mid_side(l: &[f32; 576], r: &[f32; 576], m: &mut [f32; 576], s: &mut [
             let (c, d) = (_mm256_mul_ps(_mm256_add_ps(a, b), k), _mm256_mul_ps(_mm256_sub_ps(a, b), k));
             _mm256_storeu_ps(m.as_mut_ptr().add(i), c);
             _mm256_storeu_ps(s.as_mut_ptr().add(i), d);
+            let [il, ir, ims] = lines.get(i / 8, inv.each_ref());
             let lr = _mm256_add_epi32(log(a, il), log(b, ir));
             sum = _mm256_add_epi32(sum, _mm256_sub_epi32(lr, _mm256_add_epi32(log(c, ims), log(d, ims))));
         }
@@ -418,16 +456,16 @@ unsafe fn mid_side(l: &[f32; 576], r: &[f32; 576], m: &mut [f32; 576], s: &mut [
 
 /// `x` is only read for its signs.
 #[inline(never)]
-unsafe fn quantise(x: &[f32; 576], x34: &[f32; 576], s: Step, q: &mut Quantised) {
+unsafe fn quantise(x: &[f32; 576], x34: &[f32; 576], lines: &Spread, inv: &PerBand, q: &mut Quantised) {
     unsafe {
-        let (inv, round) = (_mm256_set1_ps(s.inv34), _mm256_set1_ps(ROUND));
+        let round = _mm256_set1_ps(ROUND);
         let one = _mm256_set1_epi16(1);
         let (mut nonzero, mut big) = (0, 0);
         for i in (0..576).step_by(16) {
             let half = |j: usize| {
                 let x = _mm256_loadu_ps(x.as_ptr().add(i + j));
                 let a = _mm256_loadu_ps(x34.as_ptr().add(i + j));
-                let v = _mm256_cvttps_epi32(_mm256_fmadd_ps(a, inv, round));
+                let v = _mm256_cvttps_epi32(_mm256_fmadd_ps(a, lines.get((i + j) / 8, [inv])[0], round));
                 (_mm256_min_epu32(v, _mm256_set1_epi32(QMAX as i32)), _mm256_srli_epi32::<31>(_mm256_castps_si256(x)))
             };
             let ((a, sa), (b, sb)) = (half(0), half(8));
@@ -552,7 +590,7 @@ mod tests {
 
     /// Decodes with the decoder of `../decoder`, and compares with what the quantised lines should
     /// give through the synthesis alone. Any wrong code, table, region or count shows.
-    fn check(hz: usize, gain: u8, level: f64, tilt: f64, width: f64, stereo: Option<bool>) {
+    fn check(hz: usize, gain: u8, level: f64, tilt: f64, width: f64, stereo: Option<bool>, tuning: Tuning) {
         let mut seed = 11u32;
         let mut low = [0f64; 2];
         let pcm: Vec<i16> = (0..2 * 1152 * 60 + 500).map(|i| {
@@ -565,28 +603,22 @@ mod tests {
             let v = if c == 0 { low[0] } else { low[0] * (1.0 - width) + low[1] * width };
             (v * level * loud) as i16
         }).collect();
-        let mut e = Encoder::new(hz, gain as f32, 32).unwrap();
+        let mut e = Encoder::new(hz, gain as f32, 32, tuning).unwrap();
         e.stereo = stereo;
         e.finest = 0; // to reach the tables for large values
         let mp3 = e.encode::<false>(&pcm);
 
-        // the gain of each frame, from its header
-        let mut gains = vec![];
         let mut ms = vec![];
         let mut at = 0;
         while at < mp3.len() {
             let h = &mp3[at..];
             assert!(h[0] == 0xff && h[1] == 0xfb);
             ms.push(h[3] >> 5 & 1 == 1);
-            // 41 bits into the side information, then every 59
-            gains.push([0, 1, 2, 3].map(|i| {
-                let b = 41 + 59 * i;
-                (u16::from_be_bytes([h[4 + b / 8], h[5 + b / 8]]) >> (8 - b % 8) & 255) as i32
-            }));
             at += 144_000 * KBPS[(h[2] >> 4) as usize] / hz;
         }
         assert_eq!(at, mp3.len());
-        gains.remove(0);
+        let gains: Vec<&[Bands<i32>]> = e.used.chunks(4).collect();
+        assert_eq!(gains.len() + 1, ms.len());
         ms.remove(0);
         assert_eq!(ms.iter().filter(|m| **m).count(), e.in_ms);
 
@@ -608,16 +640,22 @@ mod tests {
                     if l & 1 == 0 && ms.get(g * LANES / 4 + l / 4) == Some(&true) {
                         let (a, b) = (lines[l], lines[l + 1]);
                         let [m, s] = &mut lines[l..l + 2] else { unreachable!() };
-                        mid_side(&a, &b, m, s, [1.0; 3]);
+                        mid_side(&a, &b, m, s, &e.shaper.lines, &[PerBand([1.0; 32]); 3]);
                     }
                 };
                 for l in 0..LANES { turn(&mut lines, l); }
                 for l in 0..LANES {
-                    let step = Step::new(gains.get(g * LANES / 4 + l / 4).map_or(210, |g| g[l % 4]) - 210);
+                    let gain = gains.get(g * LANES / 4 + l / 4).map_or(Bands([210; 24]), |g| g[l % 4]);
+                    let mut edge = 0;
+                    let mut size = [0f32; 576];
+                    for (b, w) in BAND_LONG[e.rate].iter().enumerate() {
+                        size[edge..edge + *w as usize].fill(2f32.powf((gain.0[b] - 210) as f32 / 4.0));
+                        edge += *w as usize;
+                    }
                     let mut x34 = [0f32; 576];
                     pow34(&lines[l], &mut x34);
-                    quantise(&lines[l], &x34, step, &mut q);
-                    for i in 0..576 { lines[l][i] = (t[q.value[i] as usize] * step.size).copysign(lines[l][i]); }
+                    quantise(&lines[l], &x34, &e.shaper.lines, &inverse34(&gain), &mut q);
+                    for i in 0..576 { lines[l][i] = (t[q.value[i] as usize] * size[i]).copysign(lines[l][i]); }
                 }
                 for l in 0..LANES { turn(&mut lines, l); }
                 s.run::<2, false>(lines.each_ref().map(|l| l.as_ptr()), [Block::default(); LANES], None, 576, o.each_mut().map(|l| l.as_mut_ptr()));
@@ -659,18 +697,22 @@ mod tests {
 
     #[test]
     fn decodes_to_the_quantised_lines() {
+        // as by default, and with larger factors than a small step can carry
+        let wild = Tuning { shape: 1.2, tilt: -6.0, ..Tuning::DEFAULT };
+        for tuning in [Tuning::DEFAULT, wild, Tuning { tilt: 6.0, ..wild }] {
         for stereo in [Some(false), Some(true), None] {
             for gain in (110..230).step_by(6) {
-                check(44100, gain, 30000.0, 0.02, 1.0, stereo);
+                check(44100, gain, 30000.0, 0.02, 1.0, stereo, tuning);
             }
             for width in [0.0, 0.1, 0.5] {
-                check(44100, 165, 30000.0, 0.1, width, stereo);
+                check(44100, 165, 30000.0, 0.1, width, stereo, tuning);
             }
-            check(48000, 165, 30000.0, 0.3, 0.3, stereo);
-            check(32000, 165, 30000.0, 0.3, 0.3, stereo);
-            check(32000, 120, 30000.0, 0.9, 1.0, stereo);
-            check(44100, 100, 300.0, 0.1, 1.0, stereo);
-            check(44100, 170, 0.0, 0.1, 1.0, stereo);
+            check(48000, 165, 30000.0, 0.3, 0.3, stereo, tuning);
+            check(32000, 165, 30000.0, 0.3, 0.3, stereo, tuning);
+            check(32000, 120, 30000.0, 0.9, 1.0, stereo, tuning);
+            check(44100, 100, 300.0, 0.1, 1.0, stereo, tuning);
+            check(44100, 170, 0.0, 0.1, 1.0, stereo, tuning);
+        }
         }
     }
 

@@ -1,6 +1,7 @@
 //! mp3enc in.wav out.mp3 [gain] [subbands] [--times] [--lr | --ms]: 16-bit stereo WAV only. A larger gain is a
-//! coarser step: smaller file, more noise.
-use mp3lab_enc::encode::Encoder;
+//! coarser step: smaller file, more noise. TUNE=follow,shape,tilt,smooth,floor,attack
+//! in the environment changes the noise shaping.
+use mp3lab_enc::{encode::Encoder, shape::Tuning};
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
@@ -24,7 +25,12 @@ fn main() {
     let (head, pcm, _) = unsafe { pcm.align_to::<i16>() };
     assert!(head.is_empty());
     let pcm = &pcm[..pcm.len() & !1];
-    let mut e = Encoder::new(hz, args.get(3).and_then(|a| a.parse().ok()).unwrap_or(170.0), num(4, 32).clamp(1, 32)).expect("44.1, 48 or 32 kHz only");
+    let mut u = Tuning::DEFAULT;
+    if let Ok(v) = std::env::var("TUNE") {
+        let v: Vec<f32> = v.split(',').map(|v| v.parse().unwrap()).collect();
+        u = Tuning { follow: v[0], shape: v[1], tilt: v[2], smooth: v[3], floor: v[4], attack: v[5] };
+    }
+    let mut e = Encoder::new(hz, args.get(3).and_then(|a| a.parse().ok()).unwrap_or(170.0), num(4, 32).clamp(1, 32), u).expect("44.1, 48 or 32 kHz only");
     e.stereo = args.iter().find_map(|a| match &a[..] { "--ms" => Some(true), "--lr" => Some(false), _ => None });
     let t = std::time::Instant::now();
     let out = if times { e.encode::<true>(pcm) } else { e.encode::<false>(pcm) };

@@ -1,6 +1,6 @@
 # A fast MP3 encoder
 
-State on 1 January 2027: `encoder/` makes valid files at about 3,000 times realtime on one core of a cloud
+State on 1 January 2027: `encoder/` makes valid files at about 2,800 times realtime on one core of a cloud
 Xeon, where Helix 5.2.4 (gcc -O3) makes 560. What it does and the measurements are in
 [its README](../encoder/README.md).
 
@@ -30,7 +30,11 @@ Means over the same six passages, whole song at the bitrate shown:
 | With reservoir and M/S | 98 | 63 | 3.8 |
 | Step follows the level | 99 | 56 | 3.5 |
 
-So the encoder is still well behind Helix. An earlier noise-to-mask model of our own, also used to tune the
+That was before noise shaping by frequency. With it, the scores are above Helix's at 130 kbit/s, and mixed at
+98: higher on 2f, slightly lower on Zimtohrli, where quiet passages (1:44 of the song) are the weakest. See
+[the README](../encoder/README.md). A blind test of this version has still to be done.
+
+An earlier noise-to-mask model of our own, also used to tune the
 encoder, had put it about level: do not use that one.
 
 How far to trust them: in the 12 blind comparisons above, all preferred Helix in the 6 where the listener
@@ -43,8 +47,7 @@ deciding. ViSQOL's absolute values are odd: 2.6 for Helix at 130 kbit/s in one p
 ## Next
 
 1. **Blind test at about 96 kbit/s**, with other music too.
-2. **Noise by frequency:** a step per band from a simple masking estimate, sent as scale factors, without a
-   search. The weakest passages (1:44 and 5:38 of the song) should show it first.
+2. **Noise by frequency:** done, by direct formula. To be confirmed by ear.
 3. **Short blocks** for attacks. The transforms have them, the encoder does not use them yet.
 4. **Better choices with the time left:** rate-distortion optimised quantisation (trellis).
 5. Times on the i7-1370P and the Ryzen. The noise loop of `quant.rs` uses gathers, which may be slow there.
