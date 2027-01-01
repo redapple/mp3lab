@@ -60,6 +60,8 @@ pub struct Tuning {
     pub shape: f32,
     /// doublings of the step from the first band to the last
     pub tilt: f32,
+    /// doublings taken off the step in the first band, and less and less up to 2 kHz
+    pub bass: f32,
     /// weight of each neighbour in the smoothing
     pub smooth: f32,
     /// bands count as no lower than this, in doublings, below the granule's level
@@ -77,7 +79,12 @@ pub struct Tuning {
 }
 
 impl Tuning {
-    pub const DEFAULT: Tuning = Tuning { follow: 1.0, shape: 0.65, tilt: 2.0, smooth: 0.25, floor: 5.5, attack: 0.5, jump: 4.0, short: -3.0, before: 8.0, rise: 1.0 };
+    pub const DEFAULT: Tuning = Tuning { follow: 1.0, shape: 0.65, tilt: 2.0, bass: 0.0, smooth: 0.25, floor: 5.5, attack: 0.5, jump: 4.0, short: -3.0, before: 8.0, rise: 1.0 };
+
+    /// What a long band's place adds to its gain.
+    fn tilted(&self, band: f32) -> f32 {
+        4.0 * (self.tilt * (band / 21.0 - 0.5) - self.bass * (1.0 - band / 10.0).max(0.0))
+    }
 }
 
 pub struct Shaper {
@@ -163,12 +170,12 @@ impl Shaper {
             // as the long band in the same place
             let middle = edge_short[3 * b] + 3 * n / 2;
             let long = EDGE[rate].iter().rposition(|&e| e <= middle).unwrap();
-            tilt_short[b] = 4.0 * tuning.tilt * (long as f32 / 21.0 - 0.5) + tuning.short;
+            tilt_short[b] = tuning.tilted(long as f32) + tuning.short;
         }
         Shaper {
             rate, lines: [Spread::new(&EDGE[rate]), Spread::new(&edge_short)], order, edge_short, tilt_short, compress, tuning,
             narrow: Bands(from_fn(|b| if b < BANDS { -(BAND_LONG[rate][b] as f32).log2() } else { 0.0 })),
-            tilt: Bands(from_fn(|b| 4.0 * tuning.tilt * (b as f32 / 21.0 - 0.5))),
+            tilt: Bands(from_fn(|b| tuning.tilted(b as f32))),
             before: [(Bands([-10.0; 40]), -10.0); 2],
         }
     }
