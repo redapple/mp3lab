@@ -23,6 +23,7 @@ One performance core of an i7-1370P, AVX2 build, 100 music tracks, times realtim
 
 [`encoder/`](encoder/README.md) is a minimal MP3 encoder on the decoder's vector code: about 3,000
 times realtime on one core of a cloud Xeon, AVX2 only. What is missing is in [`plans/encoder.md`](plans/encoder.md).
+`scripts/quality.py original.wav encoded.mp3...` scores files with perceptual metrics (2f, Zimtohrli, ViSQOL).
 
 ## Huffman decoding patch
 

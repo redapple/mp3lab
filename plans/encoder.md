@@ -14,15 +14,37 @@ kbit/s, one passage about 98). None of these had the reservoir and M/S.
 | Fixed step | 5 | 1 |
 | Step follows the level | 1 (the one at 98) | 5 |
 
-With the reservoir and M/S, a crude noise-to-mask model puts it about level with Helix at 98 and 124 to 130
-kbit/s. Nobody has listened to that version. The model was also used to tune the encoder, and it was wrong
-about one of the six passages.
+Nobody has listened to the version with the reservoir and M/S.
+
+## Scores
+
+`scripts/quality.py` gives perceptual scores: the 2f model and ViSQOL (from `sori-metrics`) and Zimtohrli.
+Means over the same six passages, whole song at the bitrate shown:
+
+| | kbit/s | 2f (0 to 100) | Zimtohrli (1 to 5) |
+|---|--:|--:|--:|
+| Helix | 130 | 90 | 4.8 |
+| With reservoir and M/S | 130 | 77 | 4.2 |
+| Step follows the level | 131 | 67 | 3.9 |
+| Helix | 98 | 75 | 4.6 |
+| With reservoir and M/S | 98 | 63 | 3.8 |
+| Step follows the level | 99 | 56 | 3.5 |
+
+So the encoder is still well behind Helix. An earlier noise-to-mask model of our own, also used to tune the
+encoder, had put it about level: do not use that one.
+
+How far to trust them: in the 12 blind comparisons above, all preferred Helix in the 6 where the listener
+did. The difference in score was larger where the listener heard one than where not in 35 of 36 pairs for
+Zimtohrli, 34 for 2f, 33 for ViSQOL and 31 for the noise-to-mask ratio. That is one listener and one song,
+too little to rank the metrics. They also see differences of 11 to 31 points of 2f where the listener heard
+none. Use them to catch regressions and find weak passages, on more music than this, and listen before
+deciding. ViSQOL's absolute values are odd: 2.6 for Helix at 130 kbit/s in one passage.
 
 ## Next
 
 1. **Blind test at about 96 kbit/s**, with other music too.
 2. **Noise by frequency:** a step per band from a simple masking estimate, sent as scale factors, without a
-   search.
+   search. The weakest passages (1:44 and 5:38 of the song) should show it first.
 3. **Short blocks** for attacks. The transforms have them, the encoder does not use them yet.
 4. **Better choices with the time left:** rate-distortion optimised quantisation (trellis).
 5. Times on the i7-1370P and the Ryzen. The noise loop of `quant.rs` uses gathers, which may be slow there.

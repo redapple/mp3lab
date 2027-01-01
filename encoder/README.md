@@ -98,4 +98,7 @@ Mean excess of noise over a crude masking threshold, in dB, at about 130 and 124
 
 What is left is mostly the distribution over frequency, which needs scale factors.
 
+This threshold model is crude, and published metrics put the encoder further behind Helix. Their scores are
+in [the plan](../plans/encoder.md); `scripts/quality.py` computes them.
+
 The tests decode the files with `../decoder` and find exactly the samples that the quantised lines give.
