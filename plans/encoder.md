@@ -50,6 +50,15 @@ too little to rank the metrics. They also see differences of 11 to 31 points of 
 none. Use them to catch regressions and find weak passages, on more music than this, and listen before
 deciding. ViSQOL's absolute values are odd: 2.6 for Helix at 130 kbit/s in one passage.
 
+## Is the noise what the formula expects?
+
+Measured in every band, on 4 pop files and the 70 of the EBU's SQAM, at 129 and 87 kbit/s on average: the
+median is 0.3 dB or less under what the steps that were asked for should give. 4% of the bands in pop and 6%
+in SQAM are over 3 dB louder in one granule, mostly those of 4 lines, where chance alone gives 8%. Before the
+last change to the rounding of the scale factors, 0.03% and 0.9% stayed so over half a second, and most of the
+large errors in SQAM came from `FINEST`, at about -101 dBFS. So a check of the noise with a correction is not
+worth its time. It says nothing of whether the limits themselves are right.
+
 ## Next
 
 1. **Blind test at about 96 kbit/s**, with other music too.

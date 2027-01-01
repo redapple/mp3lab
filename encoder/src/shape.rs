@@ -303,35 +303,33 @@ impl Shaper {
         let whole = |v: f32| unsafe { v.to_int_unchecked::<i32>() };
         let gain = whole(top).min(255);
         let mut f = Factors { gain, sf: [0; 40], short: false, sub: [0; 3], compress: 0, pre: false, scale: false };
-        let high = gain as f32 * 0.5 + 0.5;
-        let mut less = Bands([0i32; 40]);
-        let mut short = 0;
-        for b in 0..24 {
-            less.0[b] = if want.0[b] > 0.0 { whole((high - want.0[b] * 0.5).max(0.0)) } else { 0 };
-            short |= (less.0[b] < PRE.0[b]) as i32;
-        }
-        f.pre = short == 0;
-        let pre = if f.pre { -1 } else { 0 };
-        let tops = |less: &mut Bands<i32>, scale: i32| {
+        // The nearest factors, when each takes 1 / `unit` off the gain: without the preflag's part
+        // if it is in all of them. And the largest below and from band 11.
+        let nearest = |unit: f32| {
+            let high = gain as f32 * unit + 0.5;
+            let mut less = Bands([0i32; 40]);
+            let mut short = 0;
+            for b in 0..24 {
+                less.0[b] = if want.0[b] > 0.0 { whole((high - want.0[b] * unit).max(0.0)) } else { 0 };
+                short |= (less.0[b] < PRE.0[b]) as i32;
+            }
+            let pre = if short == 0 { -1 } else { 0 };
             let (mut a, mut c) = (0, 0);
             for b in 0..24 {
-                let v = (((less.0[b] + scale) >> scale) - (PRE.0[b] & pre)).max(0);
+                let v = less.0[b] - (PRE.0[b] & pre);
                 less.0[b] = v;
                 a = a.max(if b < 11 { v } else { 0 });
                 c = c.max(if b < 11 { 0 } else { v });
             }
-            (a, c)
+            (less, short == 0, a, c)
         };
-        let all = less;
-        let (mut a, mut c) = tops(&mut less, 0);
+        let (mut less, pre, mut a, mut c) = nearest(0.5);
+        f.pre = pre;
         if a > 15 || c > 7 {
             f.scale = true;
-            less = all;
-            tops(&mut less, 1);
+            (less, f.pre, a, c) = nearest(0.25);
             for b in 0..24 { less.0[b] = less.0[b].min(if b < 11 { 15 } else { 7 }); }
-            a = a.min(15);
-            c = c.min(7);
-            (a, c) = (less.0[..11].iter().fold(0, |m, &v| m.max(v)).min(a), less.0[11..].iter().fold(0, |m, &v| m.max(v)).min(c));
+            (a, c) = (a.min(15), c.min(7));
         }
         for b in 0..24 { f.sf[b] = less.0[b] as u8; }
         let bits = |v: i32| (32 - v.leading_zeros()) as usize;
