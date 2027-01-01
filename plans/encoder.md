@@ -44,6 +44,11 @@ Fourth blind test, `bass` at 1.5 (noise below 300 Hz about 6 dB lower, near Heli
 the same bitrate: 5 passages at 98 kbit/s, cleaner bass 2, current 0, no difference 3; 1 at 130, current 1. Too few to
 prove anything. It is now on by default, as planned before the test unless the current version won.
 
+Fifth blind test, with all of the above, against LAME 4.1 at its default 128 kbit/s CBR; files of the encoder
+average 128 kbit/s per song; levels matched, since LAME's CBR turns the sound down to 0.95. 6 passages of 5 songs:
+encoder 2, LAME 0, no difference 4, "all are very close". So no sign that it is worse, from one listener and
+mostly songs used in development. LAME's VBR, unseen music and difficult recordings are still to be tried.
+
 An earlier noise-to-mask model of our own, also used to tune the
 encoder, had put it about level: do not use that one.
 
