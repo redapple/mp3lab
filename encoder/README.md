@@ -94,7 +94,7 @@ quantised twice and no noise is measured. For each granule and channel:
 3. Nothing counts as more than 33 dB below the granule's level (`floor`).
 4. Smooth with the two neighbours: 1/4, 1/2, 1/4.
 5. The step follows the granule's level entirely, and the band's level within it by 0.65, plus 12 dB more at
-   the top than at the bottom (`tilt`).
+   the top than at the bottom (`tilt`). Below 2 kHz it is finer still, by 9 dB in the first band (`bass`).
 6. Send it as a global gain and scale factors. The second granule reuses groups of the first when equal.
 
 Steps 1, 3, 4 and the tilt are those of LC3's spectral noise shaping, the Bluetooth LE Audio codec.

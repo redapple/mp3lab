@@ -79,7 +79,7 @@ pub struct Tuning {
 }
 
 impl Tuning {
-    pub const DEFAULT: Tuning = Tuning { follow: 1.0, shape: 0.65, tilt: 2.0, bass: 0.0, smooth: 0.25, floor: 5.5, attack: 0.5, jump: 4.0, short: -3.0, before: 8.0, rise: 1.0 };
+    pub const DEFAULT: Tuning = Tuning { follow: 1.0, shape: 0.65, tilt: 2.0, bass: 1.5, smooth: 0.25, floor: 5.5, attack: 0.5, jump: 4.0, short: -3.0, before: 8.0, rise: 1.0 };
 
     /// What a long band's place adds to its gain.
     fn tilted(&self, band: f32) -> f32 {

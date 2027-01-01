@@ -40,6 +40,10 @@ Both are in the same song, and in both the encoder's noise below 300 Hz is 7 to 
 dB from 300 to 2000 Hz. 2f scored the encoder higher in both. So the tilt, which was tuned with 2f, may take too much from the
 low bands: to be tried by ear.
 
+Fourth blind test, `bass` at 1.5 (noise below 300 Hz about 6 dB lower, near Helix's at 130 kbit/s) against 0, at
+the same bitrate: 5 passages at 98 kbit/s, cleaner bass 2, current 0, no difference 3; 1 at 130, current 1. Too few to
+prove anything. It is now on by default, as planned before the test unless the current version won.
+
 An earlier noise-to-mask model of our own, also used to tune the
 encoder, had put it about level: do not use that one.
 
