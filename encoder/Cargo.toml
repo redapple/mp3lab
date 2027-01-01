@@ -1,0 +1,20 @@
+[package]
+name = "mp3lab-enc"
+version = "0.0.1"
+edition = "2024"
+description = "Prototype: the forward transforms of an MP3 encoder, many granules at once"
+
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+debug = 1
+
+[lib]
+doctest = false
+
+[features]
+sse2 = [] # SSE2 only: 4 lanes
+
+[dev-dependencies]
+mp3lab = { path = "../decoder" }

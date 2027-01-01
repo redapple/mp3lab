@@ -69,7 +69,7 @@ fn consts() -> Consts {
 
 /// y[n] = sum of x[k] cos(pi k (2n + 1) / 18)
 #[inline(always)]
-fn dct3_9(x: [V; 9]) -> [V; 9] {
+pub(crate) fn dct3_9(x: [V; 9]) -> [V; 9] {
     // cos(m * 10 degrees)
     let (c1, c2, c4) = (set(0.984_807_75), set(0.939_692_6), set(0.766_044_44));
     let (c5, c7, c8) = (set(0.642_787_6), set(0.342_020_14), set(0.173_648_18));
@@ -91,7 +91,7 @@ fn dct3_9(x: [V; 9]) -> [V; 9] {
 }
 /// y[n] = sum of x[k] cos(pi k (2n + 1) / 6)
 #[inline(always)]
-fn dct3_3(x: [V; 3]) -> [V; 3] {
+pub(crate) fn dct3_3(x: [V; 3]) -> [V; 3] {
     let t = fma(set(0.5), x[2], x[0]);
     let u = mul(set(0.866_025_4), x[1]);
     [add(t, u), sub(x[0], x[2]), sub(t, u)]

@@ -19,6 +19,11 @@ One performance core of an i7-1370P, AVX2 build, 100 music tracks, times realtim
 `scripts/race.py file.mp3...` compares it with more decoders on your machine, and
 `scripts/check.py file...` compares its output with FFmpeg's. Plans and findings are in `plans/`.
 
+## Rust encoder (prototype)
+
+[`encoder/`](encoder/README.md) is a minimal MP3 encoder on the decoder's vector code: about 3,000
+times realtime on one core of a cloud Xeon, AVX2 only. What is missing is in [`plans/encoder.md`](plans/encoder.md).
+
 ## Huffman decoding patch
 
 `patches/mp3-huffman-fast.patch` applies to the FFmpeg commit in `FFMPEG_COMMIT`.
