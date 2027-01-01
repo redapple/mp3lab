@@ -1,4 +1,4 @@
-//! mp3enc in.wav out.mp3 [gain] [subbands] [--times] [--lr | --ms]: 16-bit stereo WAV only. A larger gain is a
+//! mp3enc in.wav out.mp3 [gain] [subbands] [--times] [--lr | --ms] [--thirds]: 16-bit stereo WAV only. A larger gain is a
 //! coarser step: smaller file, more noise. TUNE=follow,shape,tilt,smooth,floor,attack,jump,short,before,rise,bass
 //! in the environment changes the noise shaping.
 use mp3lab_enc::{encode::Encoder, shape::Tuning};
@@ -31,6 +31,7 @@ fn main() {
         u = Tuning { follow: v[0], shape: v[1], tilt: v[2], smooth: v[3], floor: v[4], attack: v[5], jump: v[6], short: v[7], before: v[8], rise: v[9], bass: v[10] };
     }
     let mut e = Encoder::new(hz, args.get(3).and_then(|a| a.parse().ok()).unwrap_or(170.0), num(4, 32).clamp(1, 32), u).expect("44.1, 48 or 32 kHz only");
+    e.search_regions = !args.iter().any(|a| a == "--thirds"); // faster, 1 to 2% larger, same sound
     e.stereo = args.iter().find_map(|a| match &a[..] { "--ms" => Some(true), "--lr" => Some(false), _ => None });
     let t = std::time::Instant::now();
     let out = if times { e.encode::<true>(pcm) } else { e.encode::<false>(pcm) };

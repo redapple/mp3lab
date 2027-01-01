@@ -176,6 +176,11 @@ pub struct Encoder {
     subbands: usize,
     /// where the bands end, in pairs
     edge: [usize; 22],
+    /// by half of the big values: regions in the side information, ends of the first two in pairs
+    split: Vec<([u32; 2], [usize; 2])>,
+    /// Look for the cheapest Huffman regions, instead of a third of the bands in each: smaller
+    /// files with the same sound, for some of the speed.
+    pub search_regions: bool,
     lines: Box<[[f32; 576]; LANES]>,
     x34: Box<[[f32; 576]; LANES]>, // |x|^(3/4)
     /// the same two for the middle and side of a frame
@@ -202,12 +207,18 @@ impl Encoder {
         let rate = [44100, 48000, 32000].iter().position(|&r| r == hz)?;
         let mut band = BAND_LONG[rate].map(|w| w as usize);
         for i in 1..22 { band[i] += band[i - 1]; }
+        let split = (0..=288).map(|pairs| {
+            let n = band.iter().position(|&e| e >= 2 * pairs).unwrap() + 1;
+            let r = [(n / 3).clamp(1, 16), (n / 3).clamp(1, 8)];
+            let end = [band[r[0] - 1] / 2, band[(r[0] + r[1] - 1).min(21)] / 2];
+            ([r[0] as u32 - 1, r[1] as u32 - 1], end.map(|e| e.min(pairs)))
+        }).collect();
         Some(Encoder {
             codes: Codes::new(), rate, hz, gain, finest: FINEST,
             shaper: Shaper::new(rate, tuning),
             #[cfg(test)]
             used: vec![],
-            subbands, edge: band.map(|e| e / 2),
+            subbands, edge: band.map(|e| e / 2), split, search_regions: true,
             lines: Box::new([[0.0; 576]; LANES]), x34: Box::new([[0.0; 576]; LANES]),
             ms: Box::new([[0.0; 576]; 4]), ms34: Box::new([[0.0; 576]; 4]), stereo: None, in_ms: 0, in_short: 0, pcm: Box::new([[0.0; 576]; LANES]),
             q: Quantised { pair: [0; 288], value: [0; 576], nonzero: 0, big: 0 },
@@ -347,7 +358,7 @@ impl Encoder {
                         };
                         share[i & 1] = same;
                         let head = unsafe { put_factors(f, same, &mut w) };
-                        *side = unsafe { huffman(&self.codes, &self.edge, kind[i / 2] != 0, &self.q, &mut w) };
+                        *side = unsafe { huffman(&self.codes, &self.edge, if self.search_regions { None } else { Some(&self.split) }, kind[i / 2] != 0, &self.q, &mut w) };
                         side.bits += head;
                         side.gain = (f.gain + more).min(255) as u32;
                         (side.kind, side.sub) = (kind[i / 2], f.sub);
@@ -697,8 +708,8 @@ unsafe fn cut(c: &Codes, edge: &[usize; 22], q: &Quantised, pairs: usize) -> ([u
     }
 }
 
-/// The cheapest tables for two regions.
-fn tables_for(c: &Codes, q: &Quantised, end: [usize; 2]) -> [u32; 3] {
+/// The cheapest tables for regions that end at these pairs.
+fn tables_for(c: &Codes, q: &Quantised, end: [usize; 3]) -> [u32; 3] {
     let mut tables = [0; 3];
     let mut from = 0;
     for (r, to) in end.into_iter().enumerate() {
@@ -728,7 +739,7 @@ fn tables_for(c: &Codes, q: &Quantised, end: [usize; 2]) -> [u32; 3] {
 /// # Safety
 /// `w` must have room for 3600 bytes.
 #[inline(never)]
-unsafe fn huffman(c: &Codes, edge: &[usize; 22], switched: bool, q: &Quantised, w: &mut Writer) -> Side {
+unsafe fn huffman(c: &Codes, edge: &[usize; 22], split: Option<&Vec<([u32; 2], [usize; 2])>>, switched: bool, q: &Quantised, w: &mut Writer) -> Side {
     let start = (w.p as usize, w.n);
     // quads that would go past the last line are not possible
     let mut quads = (q.nonzero - q.big).div_ceil(4);
@@ -739,7 +750,10 @@ unsafe fn huffman(c: &Codes, edge: &[usize; 22], switched: bool, q: &Quantised, 
     }
     // the regions are fixed, and only 2, next to short blocks too
     let (region, end, tables) = if switched {
-        ([0; 2], [pairs.min(18), pairs], tables_for(c, q, [pairs.min(18), pairs]))
+        ([0; 2], [pairs.min(18), pairs], tables_for(c, q, [pairs.min(18), pairs, pairs]))
+    } else if let Some(split) = split {
+        let (region, end) = split[pairs];
+        (region, end, tables_for(c, q, [end[0], end[1], pairs]))
     } else {
         unsafe { cut(c, edge, q, pairs) }
     };
@@ -831,6 +845,7 @@ mod tests {
         }).collect();
         let mut e = Encoder::new(hz, gain as f32, 32, tuning).unwrap();
         e.stereo = stereo;
+        e.search_regions = gain % 4 != 0;
         e.finest = 0; // to reach the tables for large values
         let mp3 = e.encode::<false>(&pcm);
 

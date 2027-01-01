@@ -145,7 +145,7 @@ each of 13 tables and the two with linbits would take, 16 sums in one vector, so
 subtraction and a minimum. For each end of the first region it counts the most promising end of the second,
 then all 8 for the best one. Files are 1.3 to 1.6% smaller at 125 to 137 kbit/s, 0.9 to 1.0% at 92 to 96, and decode to the
 same samples. Counting every cut gives 1.4 to 1.7% and 1.0 to 1.2%. It costs 9% of the speed: 2,450 times realtime
-against 2,680.
+against 2,680. `--thirds` (`search_regions` in the library) turns it off.
 
 ## Why the step follows the level
 
