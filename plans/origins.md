@@ -9,15 +9,17 @@ the law makes of it. No passage is a copy. Much of what is alike follows from th
 | `tables.rs` | Made from minimp3 (CC0) since January 2027. The file did not change by a byte |
 | `dsp.rs`, `simd_*.rs` | Other algorithms: two 9-point DCT-III for the IMDCT, Lee's recursion for the DCT-32, one granule per lane |
 | `huff.rs` | Another design: several streams in one loop, entries stored and turned into floats later |
-| `lib.rs`: `dequant`, `fill_gains`, `group`, `mixed_group`, gapless, header | Written differently |
+| `lib.rs`: `dequant`, `group`, `mixed_group`, gapless, header | Written differently |
 | `lib.rs`: `stereo`, intensity, MPEG-2 scale factor lengths | Rewritten in January 2027, see below |
-| `lib.rs`: `frame` | The same order as FFmpeg's `mp_decode_layer3`, mostly the order of the bitstream. Alike by choice: 2 off the gain for M/S, gains offset by 400, the 6 rows of `LSF_NSF` |
-| `lib.rs`: `reorder`, 8 kHz | The same few steps. The sizes at 8 kHz were taken from FFmpeg, see [mpeg2](mpeg2.md) |
+| `lib.rs`: `fill_gains`, scale factors, region sizes, `reorder` | Followed FFmpeg, more than this page first said. Rewritten too, see below |
+| `lib.rs`: `frame`, the side info | The same order as FFmpeg's, which is that of the bitstream |
+| `huff.rs`: codes that run past the end of the data | The rule was set to give FFmpeg's output. It only matters for invalid files |
 
 The encoder uses `tables.rs`, `dsp.rs` and `simd_*.rs` from the decoder, so none of the parts that are alike.
 It has its own question, Helix: see [the encoder's plan](encoder.md#origin-of-the-code).
 
-`patches/` modifies FFmpeg and stays under its licence.
+Under FFmpeg's licence: `patches/`, which modifies it, and `bench/huffbench.c`, which is built on its code. The Android
+app contains FFmpeg for the comparison.
 
 ## Intensity stereo
 
@@ -39,3 +41,15 @@ the centre if that one is not intensity stereo.
 Checks: `scripts/check_iso.py`, all 16 files within 16-bit rounding. Against minimp3, patched files at all 9 rates: 1e-6.
 Open: on patched files with mixed blocks, with or without intensity stereo, minimp3 gives something else. FFmpeg
 agrees with us without intensity stereo. No ISO file at hand settles it.
+
+## Gains, scale factors, regions and reordering
+
+One list of bands for each kind of block (`Layout`) now gives all of these, and intensity stereo.
+
+- Gains count steps down from the loudest one, so that an index is never negative.
+- MPEG-1 and MPEG-2 scale factors go through the same loop: four groups, each with a count and a length.
+- The first Huffman region is a number of bands: 8 long ones, 3 short ones, or the long ones of a mixed block. The
+  sizes at 8 kHz follow from that, and are no longer special cases.
+
+It decodes to the same bits as before: 432 outputs from files at all 9 rates, with short and mixed blocks. One change for
+damaged files: when the right channel of MPEG-1 intensity stereo is lost, the left one stays where it is.

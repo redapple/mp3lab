@@ -21,6 +21,7 @@ mod tables;
 
 use dsp::{Block, Synth};
 use huff::{BATCH, Stream};
+use std::ops::Range;
 #[cfg(all(target_arch = "x86_64", not(feature = "sse2")))]
 use std::arch::x86_64::*;
 use tables::*;
@@ -53,6 +54,9 @@ impl Default for Options {
 
 /// Samples per channel that the largest batch can hold, stereo or mono.
 pub const MAX_SAMPLES: usize = BATCH * 576;
+
+/// Scale factors in each of the four groups, for long, short and mixed blocks. MPEG-2 has `LSF_NSF`.
+const SF_GROUPS: [[u8; 4]; 3] = [[6, 5, 5, 5], [9, 9, 9, 9], [8, 9, 9, 9]];
 
 /// Of MPEG-1; MPEG-2 has half of these, MPEG-2.5 a quarter.
 const RATES: [u32; 3] = [44100, 48000, 32000];
@@ -186,7 +190,7 @@ fn place_gains(ms: bool) -> [[f32; 2]; NO_PLACE as usize] {
 }
 
 /// Mid and side to left and right; the gain of the frame has the 1/sqrt(2).
-fn mid_side(a: &mut [f32], b: &mut [f32], lines: std::ops::Range<usize>) {
+fn mid_side(a: &mut [f32], b: &mut [f32], lines: Range<usize>) {
     for (x, y) in a[lines.clone()].iter_mut().zip(&mut b[lines]) {
         (*x, *y) = (*x + *y, *x - *y);
     }
@@ -194,9 +198,28 @@ fn mid_side(a: &mut [f32], b: &mut [f32], lines: std::ops::Range<usize>) {
 
 /// One band of one window, in the order of the data.
 struct Band {
-    lines: std::ops::Range<usize>,
-    windows: std::ops::Range<usize>, // a long band is in all three
+    lines: Range<usize>,
+    windows: Range<usize>, // a long band is in all three
     factor: Option<usize>, // its scale factor, which the last band does not have
+}
+
+/// What follows from the bands, for one kind of block.
+struct Layout {
+    bands: Vec<Band>,
+    ends: Vec<u16>, // of the bands, packed for the loop over the gains
+    long: usize, // how many are long
+    /// Pairs in the first Huffman region when the file does not say it.
+    first_region: u16,
+}
+
+fn layouts(rate: usize) -> [Layout; 3] {
+    let mixed_long = if rate < 3 { 8 } else { 6 };
+    // the last number is how many bands the first region covers
+    [(22, 13, 8), (0, 0, 9), (mixed_long, 3, mixed_long)].map(|(long, short, first)| {
+        let bands = bands(rate, long, short);
+        let first_region = bands[first - 1].lines.end as u16 / 2;
+        Layout { ends: bands.iter().map(|b| b.lines.end as u16).collect(), long, bands, first_region }
+    })
 }
 
 /// The bands of a granule with this many long ones, then short ones from `short` on.
@@ -270,8 +293,9 @@ struct Granule {
     block: Block,
     ms: bool,
     intensity: bool,
-    gain: i32,
-    sub_gain: [i32; 3],
+    /// How far long bands and each window are below the loudest gain, in steps of 2^(1/4).
+    down: usize,
+    down_window: [usize; 3],
     preflag: bool,
     sf_shift: u32,
     sf: [u8; 40],
@@ -280,7 +304,7 @@ struct Granule {
 }
 impl Granule {
     const EMPTY: Granule = Granule {
-        block: Block { kind: 0, mixed: false }, ms: false, intensity: false, gain: 0, sub_gain: [0; 3],
+        block: Block { kind: 0, mixed: false }, ms: false, intensity: false, down: 0, down_window: [0; 3],
         preflag: false, sf_shift: 0, sf: [0; 40], places: [NO_PLACE; 40],
     };
 }
@@ -315,14 +339,13 @@ pub struct Decoder<'a> {
     /// Main data without headers: up to 511 bytes of reservoir, then the batch.
     main: Vec<u8>,
     main_len: usize,
-    long_pairs: [u16; 23], // where long bands start
     pow43: Vec<f32>,
     /// By the 10 upper bits of a pair's table entry (two values below 16 and their signs), the
     /// two lines before the gain.
     #[cfg(any(feature = "sse2", target_arch = "aarch64"))]
     pair43: Box<[[f32; 2]; 1024]>,
-    gain: Vec<f32>, // 2^((i - 400) / 4)
-    bands: [Vec<Band>; 3], // long, short and mixed blocks
+    gain: [f32; 512], // by steps below the loudest one, 2^(45 / 4)
+    layouts: [Layout; 3], // long, short and mixed blocks
     place_gains: [[[f32; 2]; NO_PLACE as usize]; 2], // without and with M/S stereo
 }
 
@@ -379,9 +402,8 @@ impl<'a> Decoder<'a> {
                 end = end.div_ceil(2);
             }
         }
-        let mixed_long = if lsf { 6 } else { 8 };
         Some(Decoder {
-            bands: [(22, 13), (0, 0), (mixed_long, 3)].map(|(long, short)| bands(h.rate, long, short)),
+            layouts: layouts(h.rate),
             place_gains: [false, true].map(place_gains),
             skip: start,
             left: end.saturating_sub(start),
@@ -403,14 +425,13 @@ impl<'a> Decoder<'a> {
             // a mono frame is `per_frame` streams
             main: vec![0; 511 + batch / per_frame * MAX_FRAME + huff::PAD],
             main_len: 0,
-            long_pairs: std::array::from_fn(|n| BAND_LONG[h.rate][..n].iter().map(|&x| x as u16).sum::<u16>() / 2),
             pow43: (0..8207).map(|i| (i as f64).powf(4.0 / 3.0) as f32).collect(),
             #[cfg(any(feature = "sse2", target_arch = "aarch64"))]
             pair43: Box::new(std::array::from_fn(|i| {
                 let line = |v: usize, sign: usize| (v as f64).powf(4.0 / 3.0) as f32 * if sign == 1 { -1.0 } else { 1.0 };
                 [line(i & 15, i >> 8 & 1), line(i >> 4 & 15, i >> 9)]
             })),
-            gain: (0..512).map(|i| 2f64.powf((i - 400) as f64 / 4.0) as f32).collect(),
+            gain: std::array::from_fn(|i| 2f64.powf((45.0 - i as f64) / 4.0) as f32),
         })
     }
 
@@ -626,35 +647,26 @@ impl<'a> Decoder<'a> {
             let (gr, c, id) = (i / ch, i % ch, first + i);
             let len = b.get(12) as usize;
             let big = b.get(9) as usize;
-            let mut gain = b.get(8) as i32 + 190;
-            if h.ms {
-                gain -= 2; // the 1/sqrt(2) of M/S stereo
-            }
+            // M/S stereo is 2 steps lower, 1/sqrt(2)
+            let down = 255 - b.get(8) as usize + if h.ms { 2 } else { 0 };
             let sfc = b.get(if lsf { 9 } else { 4 }) as usize;
             let mut block = Block::default();
             let mut select = [0; 3];
-            let mut sub_gain = [0; 3];
+            let mut down_window = [down; 3];
             let (r0, r1);
             if b.get(1) == 1 {
                 block.kind = b.get(2) as u8;
                 block.mixed = b.get(1) == 1;
                 select[0] = b.get(5);
                 select[1] = b.get(5);
-                sub_gain = [0; 3].map(|_: i32| b.get(3) as i32);
-                // the first region, in pairs of lines
-                let short = block.kind == 2;
-                r0 = match self.rate {
-                    8 if short => 36,
-                    8 => 54,
-                    3.. if !short => 27,
-                    _ => 18,
-                };
-                r1 = 288;
+                down_window = down_window.map(|d| d + 8 * b.get(3) as usize);
+                (r0, r1) = (self.layouts[block.layout()].first_region as usize, 288);
             } else {
                 select = select.map(|_| b.get(5));
-                let a = b.get(4) as usize + 1;
-                let n = a + b.get(3) as usize + 1;
-                (r0, r1) = (self.long_pairs[a] as usize, self.long_pairs[n.min(22)] as usize);
+                // the last band of the first two regions
+                let a = b.get(4) as usize;
+                let n = a + 1 + b.get(3) as usize;
+                (r0, r1) = [a, n.min(21)].map(|k| self.layouts[0].bands[k].lines.end / 2).into();
             }
             // MPEG-2 has no preflag bit, `scalefac_compress` implies it
             let mut preflag = !lsf && b.get(1) == 1;
@@ -676,48 +688,48 @@ impl<'a> Decoder<'a> {
             pos = end;
             let mut sf = [0u8; 40];
             let mut places = [NO_PLACE; 40];
-            if lsf {
+            let right = h.intensity && c == 1;
+            let (counts, lengths) = if lsf {
                 // the right channel of intensity stereo codes its lengths in another way
-                let right = h.intensity && c == 1;
-                let first = LSF_PLACES[sfc & 1];
-                let (row, slen) = lsf_lengths(sfc, right);
+                let (row, lengths) = lsf_lengths(sfc, right);
                 preflag = row == 2;
-                if !s.bad {
-                    let kind = if block.kind != 2 { 0 } else if block.mixed { 2 } else { 1 };
-                    let counts = &LSF_NSF[row][4 * kind..4 * kind + 4];
-                    let mut k = 0;
-                    for (&n, l) in counts.iter().zip(slen) {
-                        let group = k..k + n as usize;
-                        k = group.end;
-                        sf[group.clone()].fill_with(|| m.get(l) as u8);
-                        if right {
-                            // the largest value of a length says that the band has no place
-                            let none = if l > 0 { (1 << l) - 1 } else { NO_PLACE };
-                            for (p, &x) in places[group.clone()].iter_mut().zip(&sf[group]) {
-                                *p = if x == none { NO_PLACE } else { first + x };
-                            }
+                (LSF_NSF[row].as_chunks::<4>().0[block.layout()], lengths)
+            } else {
+                let [low, high] = [0, 1].map(|half| SLEN[half][sfc] as u32);
+                (SF_GROUPS[block.layout()], [low, low, high, high])
+            };
+            // groups that the second granule takes from the first
+            let same = if gr == 1 && block.kind != 2 { scfsi[c] } else { 0 };
+            let mut k = 0;
+            for (group, (n, l)) in counts.into_iter().zip(lengths).enumerate() {
+                if s.bad {
+                    break;
+                }
+                let range = k..k + n as usize;
+                k = range.end;
+                let new = &mut sf[range.clone()];
+                if same << group & 8 != 0 {
+                    new.copy_from_slice(&self.granules[id - ch].sf[range.clone()]);
+                } else if l > 0 {
+                    // 5 at a time: 25 bits at most
+                    for five in new.chunks_mut(5) {
+                        let bits = m.get(l * five.len() as u32);
+                        for (i, x) in five.iter_mut().rev().enumerate() {
+                            *x = (bits >> (l * i as u32) & ((1 << l) - 1)) as u8;
                         }
                     }
                 }
-            } else if !s.bad {
-                let (l1, l2) = (SLEN[0][sfc] as u32, SLEN[1][sfc] as u32);
-                if block.kind == 2 {
-                    let n = if block.mixed { 17 } else { 18 };
-                    sf[..n].fill_with(|| m.get(l1) as u8);
-                    sf[n..n + 18].fill_with(|| m.get(l2) as u8);
-                } else {
-                    for (k, r) in [0..6, 6..11, 11..16, 16..21].into_iter().enumerate() {
-                        if gr == 1 && scfsi[c] >> (3 - k) & 1 == 1 {
-                            sf[r.clone()].copy_from_slice(&self.granules[id - ch].sf[r]);
-                        } else {
-                            let l = if k < 2 { l1 } else { l2 };
-                            sf[r].fill_with(|| m.get(l) as u8);
-                        }
+                if right {
+                    // In MPEG-2, the largest value of a length says that the band has no place.
+                    let (first, none) = match (lsf, l) {
+                        (false, _) => (0, 7),
+                        (_, 0) => (LSF_PLACES[sfc & 1], 1),
+                        _ => (LSF_PLACES[sfc & 1], (1 << l) - 1),
+                    };
+                    for (p, &x) in places[range].iter_mut().zip(&*new) {
+                        *p = if x < none { first + x } else { NO_PLACE };
                     }
                 }
-            }
-            if !lsf && h.intensity {
-                places = sf.map(|x| if x < 7 { x } else { NO_PLACE });
             }
             let s = &mut self.streams[id];
             s.skip = false;
@@ -739,7 +751,7 @@ impl<'a> Decoder<'a> {
             }
             let (ms, intensity) = (h.ms, h.intensity);
             self.granules[id] =
-                Granule { block, ms, intensity, gain, sub_gain, preflag, sf_shift, sf, places };
+                Granule { block, ms, intensity, down, down_window, preflag, sf_shift, sf, places };
         }
         if ch > self.format.channels && h.ms && !h.intensity {
             for i in (first..).step_by(2).take(self.per_frame) {
@@ -753,52 +765,42 @@ impl<'a> Decoder<'a> {
     /// One gain per line, for the bands below line `end`.
     #[inline(always)]
     fn fill_gains(&mut self, id: usize, end: usize) {
-        let mixed_long = self.mixed_long();
         let g = &self.granules[id];
+        let layout = &self.layouts[g.block.layout()];
         let out = &mut self.gains;
+        let gain = &self.gain;
         let mut at = 0;
         // Bands are written 32 lines at a time and the next one overwrites the excess. Most are
         // narrower, so the loop's end is then easy to predict. Bands end at line 576 at the latest,
         // which leaves the 32 lines of `gains` beyond it for the excess.
-        let mut band = |n: u8, exp: i32| {
-            let v = [self.gain[exp as usize & 511]; 32];
-            let stop = at + n as usize;
-            let mut i = at;
+        let mut fill = |stop: u16, down: usize| {
+            let v = [gain[down & 511]; 32];
+            let stop = stop as usize;
             loop {
-                let o: &mut [f32; 32] = (&mut out[i..i + 32]).try_into().unwrap();
+                let o: &mut [f32; 32] = (&mut out[at..at + 32]).try_into().unwrap();
                 *o = v;
-                i += 32;
-                if i >= stop.min(end) {
+                at += 32;
+                if at >= stop.min(end) {
                     break;
                 }
             }
             at = stop;
             at < end
         };
-        let long = if g.block.kind != 2 { 22 } else if g.block.mixed { mixed_long } else { 0 };
-        let pretab = &PRETAB[g.preflag as usize];
-        for i in 0..long {
-            let e = g.gain - ((g.sf[i] as i32 + pretab[i] as i32) << g.sf_shift);
-            if !band(BAND_LONG[self.rate][i], e) {
+        // the last bands have no scale factor, and 0 in `sf`
+        let (long, short) = layout.ends.split_at(layout.long);
+        for ((&stop, &sf), &boost) in long.iter().zip(&g.sf).zip(&PRETAB[g.preflag as usize]) {
+            if !fill(stop, g.down + (((sf + boost) as usize) << g.sf_shift)) {
                 return;
             }
         }
-        if g.block.kind == 2 {
-            let mut k = long;
-            for i in if g.block.mixed { 3 } else { 0 }..13 {
-                for sg in g.sub_gain {
-                    if !band(BAND_SHORT[self.rate][i], g.gain - 8 * sg - ((g.sf[k] as i32) << g.sf_shift)) {
-                        return;
-                    }
-                    k += 1;
+        for (stops, sf) in short.as_chunks::<3>().0.iter().zip(g.sf[layout.long..].as_chunks::<3>().0) {
+            for w in 0..3 {
+                if !fill(stops[w], g.down_window[w] + ((sf[w] as usize) << g.sf_shift)) {
+                    return;
                 }
             }
         }
-    }
-
-    /// Long bands at the start of a mixed block.
-    fn mixed_long(&self) -> usize {
-        if self.rate < 3 { 8 } else { 6 }
     }
 
     /// Table entries of stream `id` to lines of lane `l`; returns the end of the lines that may
@@ -984,7 +986,7 @@ impl<'a> Decoder<'a> {
             }
             return;
         }
-        let bands = &self.bands[if g.block.kind != 2 { 0 } else { 1 + g.block.mixed as usize }];
+        let bands = &self.layouts[g.block.layout()].bands;
         // In each window, the right channel has its own sound up to some band. Only the bands
         // after that one have a place.
         let mut own = [0; 3];
@@ -1025,23 +1027,15 @@ impl<'a> Decoder<'a> {
 
     /// Short blocks: from one window after the other to interleaved windows.
     fn reorder(&mut self, id: usize, l: usize) {
-        let mixed = self.granules[id].block.mixed;
+        let layout = &self.layouts[self.granules[id].block.layout()];
         let x = &mut self.lines[l];
-        // the long bands of a mixed block cover 36 lines, 72 at 8 kHz
-        let (mut at, first) = match mixed {
-            true if self.rate == 8 => (72, 3),
-            true => (36, 3),
-            false => (0, 0),
-        };
         let old = *x;
-        for &n in &BAND_SHORT[self.rate][first..] {
-            let n = n as usize;
-            let (a, bc) = old[at..at + 3 * n].split_at(n);
-            let (b, c) = bc.split_at(n);
-            for (((o, a), b), c) in x[at..at + 3 * n].as_chunks_mut::<3>().0.iter_mut().zip(a).zip(b).zip(c) {
-                *o = [*a, *b, *c];
+        for three in layout.bands[layout.long..].as_chunks::<3>().0 {
+            let [a, b, c] = three.each_ref().map(|band| &old[band.lines.clone()]);
+            let new = &mut x[three[0].lines.start..three[2].lines.end];
+            for (((new, a), b), c) in new.as_chunks_mut::<3>().0.iter_mut().zip(a).zip(b).zip(c) {
+                *new = [*a, *b, *c];
             }
-            at += 3 * n;
         }
     }
 }

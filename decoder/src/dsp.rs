@@ -15,6 +15,12 @@ pub struct Block {
     pub kind: u8, // 0 long, 1 start, 2 short, 3 stop
     pub mixed: bool,
 }
+impl Block {
+    /// How the lines are laid out: 0 long, 1 short, 2 mixed.
+    pub fn layout(self) -> usize {
+        if self.kind != 2 { 0 } else { 1 + self.mixed as usize }
+    }
+}
 
 struct Consts {
     /// IMDCT windows with the output signs folded in, by block type (2: normal, for the long
