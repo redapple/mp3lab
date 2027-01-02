@@ -12,6 +12,38 @@ const PAST: usize = 480;
 /// Time slots whose windows are computed together.
 const SLOTS: usize = 2;
 
+/// The standard's MDCT of N samples has cos(pi / 2N (2i + 1 + N/2) (2k + 1)) for sample i. With
+/// p = 2i + 1 + N/2, the same cosine comes back, negated, at 2N - p and, as it was, at 4N - p. So
+/// all samples land on the N/2 smallest odd p, those of a DCT-IV. This gives the place, and
+/// whether the sign changes.
+const fn lands(n: usize, i: usize) -> (usize, bool) {
+    let p = 2 * i + 1 + n / 2;
+    if p < n { (p / 2, false) } else if p < 2 * n { ((2 * n - p) / 2, true) } else { ((p - 2 * n) / 2, true) }
+}
+
+/// The two samples that land on each place, for `M` = N/2.
+const fn pairs<const M: usize>() -> [[usize; 2]; M] {
+    let mut pairs = [[0; 2]; M];
+    let mut count = [0; M];
+    let mut i = 0;
+    while i < 2 * M {
+        let (place, _) = lands(2 * M, i);
+        pairs[place][count[place]] = i;
+        count[place] += 1;
+        i += 1;
+    }
+    pairs
+}
+
+/// Windows 2 M samples, whose signs are in `w`, and adds those that share a place.
+#[inline(always)]
+fn fold<const M: usize>(x: impl Fn(usize) -> V, w: &[V]) -> [V; M] {
+    from_fn(|n| {
+        let [a, b] = const { pairs::<M>() }[n];
+        fma(w[a], x(a), mul(w[b], x(b)))
+    })
+}
+
 struct Consts {
     /// MDCT windows by block type, over 9, with the signs of the folding.
     win: [[f32; 36]; 4],
@@ -48,8 +80,8 @@ fn consts() -> Consts {
         v as f32 / (65536.0 * 32.0)
     };
     Consts {
-        win: from_fn(|k| from_fn(|i| (if i < 9 { win(k, i) } else { -win(k, i) } / 9.0) as f32)),
-        win12: from_fn(|i| (if i < 3 { sin(12.0, i) } else { -sin(12.0, i) } / 3.0) as f32),
+        win: from_fn(|k| from_fn(|i| (if lands(36, i).1 { -win(k, i) } else { win(k, i) } / 9.0) as f32)),
+        win12: from_fn(|i| (if lands(12, i).1 { -sin(12.0, i) } else { sin(12.0, i) } / 3.0) as f32),
         cs: c.map(|c| (1.0 / (1.0 + c * c).sqrt()) as f32),
         ca: c.map(|c| (c / (1.0 + c * c).sqrt()) as f32),
         long: from_fn(|n| rot(72.0, n)),
@@ -97,6 +129,7 @@ pub struct Analysis {
     flip: usize,
     blocks: [Block; LANES],
     win: [[[V; 36]; 2]; 2], // [0: the 2 subbands that mixed blocks treat apart][odd subband]
+    win12: [[V; 12]; 2],    // [odd subband]
     cs: [[V; 8]; 2],
     ca: [[V; 8]; 2],
     short: [V; 2], // lane masks
@@ -108,6 +141,8 @@ impl Analysis {
         // SAFETY: all fields are valid when zeroed; the constants are set right after.
         let mut s: Box<Analysis> = unsafe { Box::new_zeroed().assume_init() };
         s.c = consts();
+        // frequency inversion, as in `set_blocks`
+        s.win12 = from_fn(|odd| from_fn(|i| set(if odd & i & 1 == 1 { -s.c.win12[i] } else { s.c.win12[i] })));
         s.set_blocks([Block::default(); LANES]);
         s
     }
@@ -235,14 +270,10 @@ impl Analysis {
         for b in 0..sb {
             let (cur, old) = (&cur[b], &old[b]);
             let part = (b > 1) as usize;
-            let w = &self.win[part][b & 1];
             let out: &mut [V; 18] = (&mut self.x[18 * b..18 * b + 18]).try_into().unwrap();
             let prev: [V; 18] = from_fn(|t| shift::<CH>(cur[t], old[t]));
-            let mut f = [zero(); 18];
-            for n in 0..9 {
-                f[n] = fma(w[26 - n], cur[8 - n], mul(w[27 + n], cur[9 + n]));
-                f[9 + n] = fma(w[n], prev[n], mul(w[17 - n], prev[17 - n]));
-            }
+            let x = |i: usize| if i < 18 { prev[i] } else { cur[i - 18] };
+            let f: [V; 18] = fold(x, &self.win[part][b & 1]);
             // DCT-IV by two DCT-III of 9 points, as in the decoder: the matrix is symmetric
             let c = dct3_9(from_fn(|k| if k == 0 { f[0] } else { add(f[2 * k], f[2 * k - 1]) }));
             let s = dct3_9(from_fn(|k| if k == 0 { f[17] } else { sub(f[17 - 2 * k], f[18 - 2 * k]) }));
@@ -254,13 +285,8 @@ impl Analysis {
             if !self.any_short {
                 continue;
             }
-            let x: [V; 36] = from_fn(|i| {
-                let v = if i < 18 { prev[i] } else { cur[i - 18] };
-                if b & i & 1 == 1 { neg(v) } else { v }
-            });
             for win in 0..3 {
-                let v = |i: usize| mul(x[6 + 6 * win + i], set(self.c.win12[i]));
-                let f: [V; 6] = from_fn(|n| if n < 3 { add(v(8 - n), v(9 + n)) } else { add(v(n - 3), v(8 - n)) });
+                let f: [V; 6] = fold(|i| x(6 + 6 * win + i), &self.win12[b & 1]);
                 let c = dct3_3([f[0], add(f[2], f[1]), add(f[4], f[3])]);
                 let s = dct3_3([f[5], sub(f[3], f[4]), sub(f[1], f[2])]);
                 for n in 0..3 {

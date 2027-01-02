@@ -16,7 +16,7 @@ the law makes of it. No passage is a copy. Much of what is alike follows from th
 | `huff.rs`: codes that run past the end of the data | The rule was set to give FFmpeg's output. It only matters for invalid files |
 
 The encoder uses `tables.rs`, `dsp.rs` and `simd_*.rs` from the decoder, so none of the parts that are alike.
-It has its own question, Helix: see [the encoder's plan](encoder.md#origin-of-the-code).
+It has its own question, [Helix](#the-encoder-next-to-helix).
 
 Under FFmpeg's licence: `patches/`, which modifies it, and `bench/huffbench.c`, which is built on its code. The Android
 app contains FFmpeg for the comparison.
@@ -53,3 +53,30 @@ One list of bands for each kind of block (`Layout`) now gives all of these, and 
 
 It decodes to the same bits as before: 432 outputs from files at all 9 rates, with short and mixed blocks. One change for
 damaged files: when the right channel of MPEG-1 intensity stereo is lost, the left one stays where it is.
+
+## The encoder next to Helix
+
+A reading of `encoder/` next to Helix's hmp3 (RPSL/RCSL), in January 2027. Helix's source was read before the encoder was
+written, so this is not a clean-room implementation. No passage is a copy.
+
+| Step | Helix | Here |
+|---|---|---|
+| Noise of each band | A masking model, then several steps tried for each band | A formula on the levels of the bands, no trial |
+| Left and right, or M/S | Energies of the bands, with a memory of the last choice | An estimate of the bits for both |
+| Attacks | Energies of the filterbank's output | Changes in the slope of the samples |
+| Scale factors | Tested against the limits of four modes | The nearest ones, then the smallest mode that holds them |
+| Huffman regions | A table, then small adjustments | A search for the cheapest cut |
+| Counting bits | Sums for two tables in one integer | The same idea, with more tables at once |
+| Bitrate | The smallest frame that fits, which may refill the reservoir | The smallest frame that fits |
+| Filterbank | The window's symmetries, then Lee's recursion | The same mathematics, one granule per lane |
+| MDCT | Folding, then an 18-point DCT of its own kind | Folding, then two 9-point DCT-III |
+
+Two things were closer, and were changed:
+
+- The folding before the MDCT was written out with the same indices in the same order. `lands` in `analysis.rs` now
+  works out from the symmetries of the standard's cosine where each sample goes, and one function does long and short
+  blocks. The files for 9 tracks are the same to the last bit, at the same speed.
+- `quant.rs` had a faster equivalent of Helix's noise measurement. The encoder had no more use for it, and it was removed.
+
+Also alike, but from the standard or common to most encoders: the order of the block types, 0.4054 before truncating,
+and x^(3/4) by two square roots.

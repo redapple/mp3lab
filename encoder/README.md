@@ -2,8 +2,6 @@
 
 - `analysis.rs`: the forward transforms, samples in, 576 lines per granule and channel out. Long,
   start, short, stop and mixed blocks.
-- `quant.rs` (AVX2 only): the inner loops of a bit-allocation search, x^(3/4) and the error left by a
-  step size. The minimal encoder does not use the latter yet.
 - `encode.rs` (AVX2 only): the smallest complete encoder. MPEG-1 stereo, short blocks
   for attacks, M/S stereo by frame, and a bit reservoir.
 - `attack.rs` (AVX2 only): finds the attacks, on the 16-bit samples of both channels at once.
@@ -29,30 +27,6 @@ One core of a cloud Xeon, 505 s of 44.1 kHz stereo music, long blocks, best of 1
 
 The lines match Helix's, scale and signs included, with a difference 121 dB down.
 Not tried: the `sse2` feature, ARM.
-
-## Quantise and measure
-
-The 1.2 to 1.4 million calls that Helix's search makes on 125 s of music (7 tracks), recorded and
-replayed from cache, best of 15, same Xeon. Helix's version also takes a logarithm.
-
-| | 128k | V75 | 256k |
-|---|--:|--:|--:|
-| `noise`, ns per call | 8.3 | 8.2 | 8.6 |
-| Helix's, gcc -O3 | 20.5 | 20.2 | 22.5 |
-| `pow34`, ms in all | 3.2 | 3.2 | 3.2 |
-| Helix's | 7.4 | 7.3 | 7.4 |
-
-All but 5 of the 4 million answers are within 0.02 dB of Helix's. In those 5, a line falls on a rounding
-boundary.
-
-A call covers 12 lines on average, and a third are for 4 lines, so 8 lanes are mostly not full.
-
-Tried and dropped, no faster on this trace:
-
-- Picking a register lookup instead of a gather when all values are below 8 or 16: 9.9 ns per call
-  against 8.9 in the same run. The branch costs more than the gather. A CPU with slow gathers may differ.
-- One step per lane, 8 steps at once: the search only tries 2.1 steps per band.
-- The 11 lowest bands of a granule in one pass, 8 steps each.
 
 ## The minimal encoder
 

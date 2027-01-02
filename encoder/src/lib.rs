@@ -1,12 +1,11 @@
-//! Prototype of a fast MP3 encoder: forward transforms, the inner loops of a bit-allocation search,
-//! and a minimal encoder with a direct noise shaping instead of a search.
+//! Prototype of a fast MP3 encoder: forward transforms, and a minimal encoder with a
+//! direct noise shaping instead of a search.
 //!
 //! The vectors, the short DCTs and the synthesis used by the tests are the decoder's own files.
 
 pub mod analysis;
 #[cfg(all(target_arch = "x86_64", not(feature = "sse2")))]
 pub mod encode;
-pub mod quant;
 #[cfg(all(target_arch = "x86_64", not(feature = "sse2")))]
 pub mod shape;
 #[cfg(all(target_arch = "x86_64", not(feature = "sse2")))]

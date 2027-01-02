@@ -74,7 +74,7 @@ worth its time. It says nothing of whether the limits themselves are right.
 2. **Noise by frequency:** done, by direct formula. To be confirmed by ear.
 3. **Short blocks** for attacks: done. Next, less noise in the low bands (see the third blind test).
 4. **Better choices with the time left:** rate-distortion optimised quantisation (trellis).
-5. Times on the i7-1370P and the Ryzen. The noise loop of `quant.rs` uses gathers, which may be slow there.
+5. Times on the i7-1370P and the Ryzen.
 6. NEON and SSE2. The transforms are written for them but were not tried; the rest is AVX2 only.
 7. Mono, MPEG-2 rates, gapless information, encoding as a stream.
 
@@ -82,5 +82,5 @@ worth its time. It says nothing of whether the limits themselves are right.
 
 The formulas are the standard's, and the code tables come from minimp3 (CC0), see [origins](origins.md).
 No code is from Helix (RPSL/RCSL), which was the reference for speed and noise. Its source, the
-noise loop and transforms included, was read before these were written, so this is not a clean-room
-implementation.
+transforms included, was read before these were written, so this is not a clean-room
+implementation. [Origins](origins.md#the-encoder-next-to-helix) compares the two step by step.

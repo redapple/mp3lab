@@ -6,7 +6,6 @@
 use crate::analysis::Analysis;
 use crate::attack::Attacks;
 use crate::dsp::{Block, LANES};
-use crate::quant::{QMAX, ROUND};
 use crate::shape::{Bands, Factors, PerBand, Shaper, Spread, Tuning, Wanted, inverse, inverse34};
 use crate::tables::*;
 use std::arch::x86_64::*;
@@ -24,6 +23,10 @@ const SPAN: usize = 1440;
 const AHEAD: usize = 128;
 /// Level, as a power of 2, at which the step is the one asked for.
 const REFERENCE: f32 = -10.0;
+/// What the standard's example encoder adds before it truncates.
+const ROUND: f32 = 0.4054;
+/// Largest quantised value that Layer III can carry: 15 + 13 bits.
+const QMAX: usize = 8206;
 /// Smallest global_gain chosen: finer than 16-bit samples need.
 const FINEST: i32 = 146;
 
