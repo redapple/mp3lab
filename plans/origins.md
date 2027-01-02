@@ -10,7 +10,7 @@ the law makes of it. No passage is a copy. Much of what is alike follows from th
 | `dsp.rs`, `simd_*.rs` | Other algorithms: two 9-point DCT-III for the IMDCT, Lee's recursion for the DCT-32, one granule per lane |
 | `huff.rs` | Another design: several streams in one loop, entries stored and turned into floats later |
 | `lib.rs`: `dequant`, `fill_gains`, `group`, `mixed_group`, gapless, header | Written differently |
-| `lib.rs`: `stereo`, the intensity part | **Closest.** The same walk from the top band down, a flag for each window, limits of 7 and 32, and a bit mask of illegal positions. minimp3 does it in another way |
+| `lib.rs`: `stereo`, intensity, MPEG-2 scale factor lengths | Rewritten in January 2027, see below |
 | `lib.rs`: `frame` | The same order as FFmpeg's `mp_decode_layer3`, mostly the order of the bitstream. Alike by choice: 2 off the gain for M/S, gains offset by 400, the 6 rows of `LSF_NSF` |
 | `lib.rs`: `reorder`, 8 kHz | The same few steps. The sizes at 8 kHz were taken from FFmpeg, see [mpeg2](mpeg2.md) |
 
@@ -19,5 +19,23 @@ It has its own question, Helix: see [the encoder's plan](encoder.md#origin-of-th
 
 `patches/` modifies FFmpeg and stays under its licence.
 
-To do, for a decoder that owes nothing to FFmpeg: write the intensity part of `stereo`, and the MPEG-2 scale
-factor lengths, again from the standard or after minimp3, and check them with `scripts/check.py`.
+## Intensity stereo
+
+The first version followed FFmpeg, down to a fault: it got the last band wrong, and failed the ISO test files
+`l3-test45` and `l3-test46`. FFmpeg, at our commit, still does. The rewrite was not done in a clean room: the same
+author had read FFmpeg's version, and minimp3's. What is different:
+
+- Scale factors become places while they are read: one number for the version, the step and the position, or "no
+  place". The gains of all 71 places are in one table.
+- One list of bands for each kind of block, made once. A long band belongs to all three windows, so the same loop
+  does long, short and mixed blocks.
+- One pass finds where the right channel's own sound ends, a second goes up through the bands. The bands between two places
+  go through M/S together.
+- MPEG-2 scale factor lengths are the digits of one number, with the sizes in a table.
+
+The rule for the last band, which has no scale factor, comes from minimp3 (CC0): it does as the band before, or is in
+the centre if that one is not intensity stereo.
+
+Checks: `scripts/check_iso.py`, all 16 files within 16-bit rounding. Against minimp3, patched files at all 9 rates: 1e-6.
+Open: on patched files with mixed blocks, with or without intensity stereo, minimp3 gives something else. FFmpeg
+agrees with us without intensity stereo. No ISO file at hand settles it.

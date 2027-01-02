@@ -3,7 +3,8 @@
 
 Encodes 5 seconds of each input with LAME at the 9 sample rates of Layer III, in mono, joint and
 plain stereo, at a low and a high bitrate, then patches copies into what LAME does not make:
-intensity stereo and mixed blocks. Needs a release build of decoder/, ffmpeg with libmp3lame to encode, and git, make and a C compiler:
+intensity stereo and mixed blocks. With intensity stereo, FFmpeg gets the last band wrong: those
+files are only checked against themselves (mono, batch sizes), scripts/check_iso.py does the rest. Needs a release build of decoder/, ffmpeg with libmp3lame to encode, and git, make and a C compiler:
 the reference is the FFmpeg of FFMPEG_COMMIT, built on the first run.
 With --before, another build's output on the same files must be identical where it decodes them."""
 import argparse, array, os, subprocess, sys
@@ -175,7 +176,8 @@ def main():
         name = os.path.basename(f)
         kind = name.removesuffix(".mp3").split("-")
         kind = kind[4] if len(kind) > 4 else "plain"
-        ref, ours = ffmpeg(f), mp3lab(MP3LAB, f, "--no-gapless")
+        ours = mp3lab(MP3LAB, f, "--no-gapless")
+        ref = ours if kind == "intensity" else ffmpeg(f)
         if ours is None:
             failed.append(f"{name}: not decoded")
             continue
@@ -183,7 +185,8 @@ def main():
         worst[kind] = max(worst.get(kind, 0), e)
         if e > LIMIT:
             failed.append(f"{name}: {len(ours)} samples for {len(ref)}, largest error {e:.1e}")
-        trimmed, expected = mp3lab(MP3LAB, f), ffmpeg(f, gapless=True)
+        trimmed = mp3lab(MP3LAB, f)
+        expected = trimmed if kind == "intensity" else ffmpeg(f, gapless=True)
         if (e := error(expected, trimmed, peak(ref))) > LIMIT:
             failed.append(f"{name}: gapless, {len(trimmed)} samples for {len(expected)}, largest error {e:.1e}")
         # LAME was given 5 s: that many samples come back
