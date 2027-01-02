@@ -43,4 +43,4 @@ encodes from the given audio at all nine sample rates.
 
 Not supported: free format, format changes inside a file. Damaged granules are silent, without concealment.
 
-`src/tables.rs` is made by `scripts/gen_tables.py` from FFmpeg's copies of the standard's tables.
+`src/tables.rs` is made by `scripts/gen_tables.py` from minimp3's copies of the standard's tables (CC0).

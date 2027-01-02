@@ -80,7 +80,7 @@ worth its time. It says nothing of whether the limits themselves are right.
 
 ## Origin of the code
 
-The formulas are the standard's, and the code tables come from `decoder/src/tables.rs`, so from FFmpeg's
-copies. No code is from Helix (RPSL/RCSL), which was the reference for speed and noise. Its source, the
+The formulas are the standard's, and the code tables come from minimp3 (CC0), see [origins](origins.md).
+No code is from Helix (RPSL/RCSL), which was the reference for speed and noise. Its source, the
 noise loop and transforms included, was read before these were written, so this is not a clean-room
 implementation.

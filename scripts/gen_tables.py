@@ -1,42 +1,125 @@
 #!/usr/bin/env python3
-"""gen_tables.py ffmpeg_src : prints decoder/src/tables.rs (constants of ISO 11172-3, read from FFmpeg's sources)"""
-import re, sys
-src = sys.argv[1] + "/libavcodec/"
-def arr(f, name):
-    s = open(src + f).read()
-    m = re.search(re.escape(name) + r"\s*(\[[^=]*\])\s*=\s*\{(.*?)\};", s, re.S)
-    body = re.sub(r"/\*.*?\*/", "", m.group(2), flags=re.S)
-    return [int(x, 0) for x in re.findall(r"-?\b(?:0x[0-9a-fA-F]+|\d+)\b", body)]
-c = "mpegaudiodec_common.c"
+"""gen_tables.py [minimp3.h] : prints decoder/src/tables.rs
+
+The constants of ISO 11172-3 and 13818-3, read from minimp3, which is in the public domain (CC0).
+Without an argument, fetches the pinned version into work/."""
+import os, re, subprocess, sys
+
+REPO, COMMIT = "https://github.com/lieff/minimp3", "e73087afd1ffbdb66ae22598d419fee8ec667163"
+
+
+def fetch():
+    d = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "work/minimp3-tables")
+    git = lambda *a: subprocess.run(["git", "-C", d, *a], check=True)
+    if not os.path.exists(d + "/minimp3.h"):
+        subprocess.run(["git", "init", "-q", d], check=True)
+        git("fetch", "-q", "--depth", "1", REPO, COMMIT)
+        git("checkout", "-q", "FETCH_HEAD")
+    return d + "/minimp3.h"
+
+
+src = open(sys.argv[1] if len(sys.argv) > 1 else fetch()).read()
+
+
+def arr(name):
+    m = re.search(r"\b" + name + r"\s*(?:\[[^=]*\])\s*=\s*\{(.*?)\};", src, re.S)
+    return [int(x) for x in re.findall(r"-?\d+", re.sub(r"/\*.*?\*/", "", m.group(1), flags=re.S))]
+
+
+def rows(v, n):
+    return [v[i:i + n] for i in range(0, len(v), n)]
+
+
+def pair_codes(tree):
+    """(length, x << 4 | y) of each code, in the order of the codes, from a tree of lookups: below
+    0 there is another one, of `v & 7` bits at `-(v >> 3)`; otherwise length << 8 | y << 4 | x."""
+    found = []
+
+    def walk(at, width, code, used):
+        for i in range(1 << width):
+            v = tree[at + i]
+            if v < 0:
+                walk(-(v >> 3), v & 7, code << width | i, used + width)
+            else:
+                n = v >> 8  # of the bits of this lookup
+                if i & ((1 << (width - n)) - 1) == 0:  # the first of those that share the code
+                    found.append(((code << n | i >> (width - n)) << (32 - used - n), used + n, (v & 15) << 4 | v >> 4 & 15))
+
+    walk(0, 5, 0, 0)
+    return [(n, v) for _, n, v in sorted(found)]
+
+
+def quad_codes(tab):
+    """Code and length for each of 16 values: 4 bits give value << 4 | 8 | length, or where to look
+    with up to 3 bits more."""
+    code = [0] * 16
+    length = [0] * 16
+    for i in range(128):
+        v = tab[i >> 3]
+        if not v & 8:
+            v = tab[(v >> 3) + ((i & 7) >> (3 - (v & 3)))]
+        n = v & 7
+        code[v >> 4], length[v >> 4] = i >> (7 - n), n
+    return code, length
+
+
+def window():
+    """First half of the window. minimp3 has lines 1 to 15 of each 32, and those that mirror them,
+    in `g_win`; lines 0 and 16 are in the code of `mp3d_synth_pair`."""
+    w = [0] * 257
+    for r, row in enumerate(rows(arr("g_win"), 16), 1):
+        for k in range(8):
+            w[32 * k + r], w[32 * (k + 1) - r] = row[2 * k], -row[2 * k + 1]
+    body = re.search(r"static void mp3d_synth_pair\(.*?\n\}", src, re.S).group(0)
+    first, second = body.split("z += 2;")
+    for k, v in enumerate(re.findall(r"\*\s*(\d+);", first), 1):
+        w[32 * k] = int(v) * (1 if k % 2 == 0 else -1)
+    for at, v in re.findall(r"z\[\s*(\d+)\*64\] \* (-?\d+);", second):
+        at, v = int(at), int(v)
+        if at < 8: w[32 * at + 16] = v
+        else: w[32 * (15 - at) + 16] = -v
+    return w
+
+
 def out(name, ty, v, shape=None):
     if shape:
         n = len(v) // shape
-        rows = ",\n    ".join("[" + ", ".join(map(str, v[i*n:(i+1)*n])) + "]" for i in range(shape))
-        print(f"pub static {name}: [[{ty}; {n}]; {shape}] = [\n    {rows},\n];")
+        r = ",\n    ".join("[" + ", ".join(map(str, x)) + "]" for x in rows(v, n))
+        print(f"pub static {name}: [[{ty}; {n}]; {shape}] = [\n    {r},\n];")
     else:
         print(f"pub static {name}: [{ty}; {len(v)}] = [")
-        for i in range(0, len(v), 16): print("    " + ", ".join(map(str, v[i:i+16])) + ",")
+        for x in rows(v, 16): print("    " + ", ".join(map(str, x)) + ",")
         print("];")
+
+
+tabs, index, linbits = arr("tabs"), arr("tabindex"), arr("g_linbits")
+trees = sorted(set(index) - {0})  # in the order of the tables; those with linbits share two
+codes = [pair_codes(tabs[t:]) for t in trees]
+select = [v for t, l in zip(index, linbits) for v in (trees.index(t) + 1 if t else 0, l)]
+quads = [quad_codes(arr(t)) for t in ("tab32", "tab33")]
+# minimp3 has one row for 11.025 and 12 kHz, which are the same, and starts with the lowest rates
+rates = [5, 6, 7, 2, 3, 4, 0, 0, 1]
+long, short = rows(arr("g_scf_long"), 23), rows(arr("g_scf_short"), 40)
+parts = [rows(p, 4)[1:] for p in rows(arr("g_scf_partitions"), 28)]  # long, mixed, short; MPEG-1 first
+slen = arr("g_scfc_decode")
+
 print("// Generated by scripts/gen_tables.py. Do not edit.\n")
 print("/// Code lengths, in code order, of tables 1-3, 5-13, 15, 16 and 24.")
-out("HUFF_LEN", "u8", arr(c, "mpa_hufflens"))
+out("HUFF_LEN", "u8", [n for c in codes for n, _ in c])
 print("/// Values of the same codes: x in the high nibble, y in the low one.")
-out("HUFF_SYM", "u8", arr(c, "mpa_huffsymbols"))
-out("HUFF_COUNT_M1", "u8", arr(c, "mpa_huff_sizes_minus_one"))
+out("HUFF_SYM", "u8", [v for c in codes for _, v in c])
+out("HUFF_COUNT_M1", "u8", [len(c) - 1 for c in codes])
 print("/// table_select -> (index of the code table, 0 for none; linbits)")
-out("HUFF_SELECT", "u8", arr(c, "ff_mpa_huff_data"), 32)
-out("QUAD_CODE", "u8", arr(c, "mpa_quad_codes"), 2)
-out("QUAD_LEN", "u8", arr(c, "mpa_quad_bits"), 2)
+out("HUFF_SELECT", "u8", select, 32)
+out("QUAD_CODE", "u8", quads[0][0] + quads[1][0], 2)
+out("QUAD_LEN", "u8", quads[0][1] + quads[1][1], 2)
 print("/// 44.1, 48 and 32 kHz, then half those rates, then a quarter")
-out("BAND_LONG", "u8", arr(c, "ff_band_size_long"), 9)
-out("BAND_SHORT", "u8", arr(c, "ff_band_size_short"), 9)
+out("BAND_LONG", "u8", [v for r in rates for v in long[r][:22]], 9)
+out("BAND_SHORT", "u8", [v for r in rates for v in short[r][:39:3]], 9)
 print("/// MPEG-2: scale factors in each of the 4 groups. By range of scalefac_compress (3, then 3 for")
 print("/// intensity stereo), then long, short and mixed blocks.")
-out("LSF_NSF", "u8", arr(c, "ff_lsf_nsf_table"), 6)
-out("PRETAB", "u8", arr(c, "ff_mpa_pretab"), 2)
-import glob
-f = next(x for x in ("mpegaudiodsp_data.c", "mpegaudiodata.c") if "ff_mpa_enwindow" in open(src + x).read())
+out("LSF_NSF", "u8", [v for i in range(6) for k in (0, 2, 1) for v in parts[k][i]], 6)
+out("PRETAB", "u8", [0] * 22 + [0] * 11 + arr("g_preamp") + [0], 2)
 print("/// First half of the synthesis window, times 65536.")
-out("WINDOW", "i32", arr(f, "ff_mpa_enwindow"))
-sl = next(x for x in ("mpegaudiodata.c", c, "mpegaudiotabs.c") if "ff_slen_table" in open(src + x).read())
-out("SLEN", "u8", arr(sl, "ff_slen_table"), 2)
+out("WINDOW", "i32", window())
+out("SLEN", "u8", [v >> 2 for v in slen] + [v & 3 for v in slen], 2)
